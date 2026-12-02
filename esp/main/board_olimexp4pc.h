@@ -7,6 +7,9 @@
 // pre-decoding fast path (USE_FAST=pd) needs about 3MB more.
 #define PSRAM_ALLOC_LEN (24 * 1024 * 1024)
 
+// Log FreeRTOS task CPU time, stacks and heap every 10s (sysmon.c).
+#define SYSMON_PERIOD_MS 10000
+
 // XXX: ld reports "error: Total discarded sections size is X bytes"
 //#define IRAM_ATTR_CPU_EXEC1 IRAM_ATTR
 #define IRAM_ATTR_CPU_EXEC1

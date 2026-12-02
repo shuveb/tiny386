@@ -174,6 +174,7 @@ void i2s_main();
 void wifi_main(const char *, const char *);
 void storage_init(void);
 void usb_setup(void);
+void sysmon_start(void);
 
 struct esp_ini_config {
 	const char *filename;
@@ -306,4 +307,5 @@ void app_main(void)
 		xTaskCreatePinnedToCore(i386_task, "i386_main", 4096, &config, 3, NULL, 1);
 		xTaskCreatePinnedToCore(vga_task, "vga_task", 4096, NULL, 0, NULL, 0);
 	}
+	sysmon_start();
 }

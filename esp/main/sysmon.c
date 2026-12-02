@@ -1,0 +1,124 @@
+// Periodic FreeRTOS-level resource log: CPU time per task, idle time per core,
+// stack headroom and heap usage.  Enabled by SYSMON_PERIOD_MS in the board
+// header; needs CONFIG_FREERTOS_USE_TRACE_FACILITY, GENERATE_RUN_TIME_STATS and
+// VTASKLIST_INCLUDE_COREID.
+//
+// CPU figures are percent of one core over the last period.  Time spent in
+// interrupt handlers is charged to whichever task was interrupted.  Hardware
+// that works without the CPU (the DSI controller reading the HDMI frame buffer
+// by DMA) does not show up here at all.
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(SYSMON_PERIOD_MS) && configGENERATE_RUN_TIME_STATS && configUSE_TRACE_FACILITY
+
+#define SYSMON_MAX_TASKS 40
+
+static struct {
+	UBaseType_t num;
+	configRUN_TIME_COUNTER_TYPE runtime;
+} prev[SYSMON_MAX_TASKS];
+static int nprev;
+
+static int by_runtime(const void *a, const void *b)
+{
+	const TaskStatus_t *x = a, *y = b;
+	// ulRunTimeCounter holds this period's delta at this point
+	return (y->ulRunTimeCounter > x->ulRunTimeCounter) -
+		(y->ulRunTimeCounter < x->ulRunTimeCounter);
+}
+
+static void sysmon_task(void *arg)
+{
+	static TaskStatus_t st[SYSMON_MAX_TASKS];
+	static char line[160];
+	configRUN_TIME_COUNTER_TYPE total, prev_total = 0;
+
+	for (;;) {
+		vTaskDelay(pdMS_TO_TICKS(SYSMON_PERIOD_MS));
+		int n = uxTaskGetSystemState(st, SYSMON_MAX_TASKS, &total);
+		configRUN_TIME_COUNTER_TYPE dt = total - prev_total;
+		prev_total = total;
+		if (n == 0 || dt == 0)
+			continue;
+
+		// replace each task's total run time with the delta for this period
+		static typeof(prev) cur;
+		for (int i = 0; i < n; i++) {
+			configRUN_TIME_COUNTER_TYPE old = 0;
+			for (int j = 0; j < nprev; j++) {
+				if (prev[j].num == st[i].xTaskNumber) {
+					old = prev[j].runtime;
+					break;
+				}
+			}
+			cur[i].num = st[i].xTaskNumber;
+			cur[i].runtime = st[i].ulRunTimeCounter;
+			st[i].ulRunTimeCounter -= old;
+		}
+		memcpy(prev, cur, sizeof(prev));
+		nprev = n;
+
+		// The kernel adds to a task's counter only when the task is switched
+		// out (vTaskSwitchContext), so one that never yields, like the
+		// emulator, shows no time at all.  Credit the time nothing else on
+		// a core accounts for to the highest-priority runnable task pinned
+		// there, which is the one the scheduler keeps running.  (A task on
+		// another core is reported as eReady, not eRunning.)
+		for (int core = 0; core < portNUM_PROCESSORS; core++) {
+			configRUN_TIME_COUNTER_TYPE used = 0;
+			int top = -1;
+			for (int i = 0; i < n; i++) {
+				if (st[i].xCoreID != core)
+					continue;
+				used += st[i].ulRunTimeCounter;
+				if (st[i].eCurrentState != eRunning && st[i].eCurrentState != eReady)
+					continue;
+				if (top < 0 || st[i].uxCurrentPriority > st[top].uxCurrentPriority)
+					top = i;
+			}
+			if (top >= 0 && used < dt && dt - used > dt / 100)
+				st[top].ulRunTimeCounter += dt - used;
+		}
+		qsort(st, n, sizeof(st[0]), by_runtime);
+
+		fprintf(stderr, "sysmon: %u ms, heap internal %u free (min %u), psram %u free (min %u, largest %u)\n",
+			(unsigned) (dt / 1000),
+			(unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+			(unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+			(unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+		for (int i = 0; i < n; i++) {
+			// percent of one core, in tenths
+			unsigned p = (unsigned) ((uint64_t) st[i].ulRunTimeCounter * 1000 / dt);
+			if (p == 0 && strncmp(st[i].pcTaskName, "IDLE", 4) != 0)
+				continue;
+			int core = st[i].xCoreID;
+			snprintf(line, sizeof(line), "sysmon:   %-16s core %c prio %2u cpu %3u.%u%% stack free %u\n",
+				 st[i].pcTaskName,
+				 core == tskNO_AFFINITY ? '*' : '0' + core,
+				 (unsigned) st[i].uxCurrentPriority,
+				 p / 10, p % 10,
+				 (unsigned) st[i].usStackHighWaterMark);
+			fputs(line, stderr);
+		}
+	}
+}
+
+void sysmon_start(void)
+{
+	xTaskCreatePinnedToCore(sysmon_task, "sysmon", 4096, NULL, 1, NULL, 0);
+}
+
+#else
+
+void sysmon_start(void)
+{
+}
+
+#endif
