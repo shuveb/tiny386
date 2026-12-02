@@ -2,8 +2,10 @@
 // requires esp-idf v6.0.x
 #define BUILD_ESP32
 
-// 32MB PSRAM on board; leave room for the HDMI frame buffer and the heap.
-#define PSRAM_ALLOC_LEN (20 * 1024 * 1024)
+// 32MB PSRAM on board; leave room for the HDMI frame buffer (2.8MB) and the
+// heap.  16MB guest RAM plus VGA and the frame buffer take about 18.5MB; the
+// pre-decoding fast path (USE_FAST=pd) needs about 3MB more.
+#define PSRAM_ALLOC_LEN (24 * 1024 * 1024)
 
 // XXX: ld reports "error: Total discarded sections size is X bytes"
 //#define IRAM_ATTR_CPU_EXEC1 IRAM_ATTR

@@ -1,8 +1,28 @@
+# USE_FAST = n/y/pd: fast path in front of the interpreter (../../fast/),
+# pd: with pre-decoding.  Same meaning as in the top-level Makefile.
+if(NOT DEFINED USE_FAST)
+    if(BOARD STREQUAL "olimexp4pc")
+        set(USE_FAST "pd")
+    else()
+        set(USE_FAST "n")
+    endif()
+endif()
+if(USE_FAST STREQUAL "n")
+    set(CPU_SRC "../../i386.c")
+elseif(USE_FAST STREQUAL "pd")
+    set(CPU_SRC "../../fast/fast.c")
+    # global, as in the Makefile: fpu.c needs them too
+    add_definitions(-DUSE_FAST -DFAST_PD)
+else()
+    set(CPU_SRC "../../fast/fast.c")
+    add_definitions(-DUSE_FAST)
+endif()
+
 idf_component_register(SRCS "esp_main.c"
 "../../adlib.c"
 "../../fmopl.c"
 "../../fpu.c"
-"../../i386.c"
+"${CPU_SRC}"
 "../../i8042.c"
 "../../i8254.c"
 "../../i8259.c"
@@ -34,7 +54,7 @@ if(NOT DEFINED BOARD)
     set(BOARD "jc3248w535")
 endif()
 
-message(STATUS "Building for BOARD=${BOARD}")
+message(STATUS "Building for BOARD=${BOARD} USE_FAST=${USE_FAST}")
 
 add_definitions(-include ${CMAKE_CURRENT_SOURCE_DIR}/board_${BOARD}.h)
 
@@ -51,7 +71,7 @@ add_definitions(-DUSE_FMOPL)
 set_source_files_properties("../../adlib.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../fmopl.c" PROPERTIES COMPILE_FLAGS "-Wno-all -fsingle-precision-constant")
 set_source_files_properties("../../fpu.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
-set_source_files_properties("../../i386.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
+set_source_files_properties("${CPU_SRC}" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("../../i8042.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../vga.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("../../pc.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
