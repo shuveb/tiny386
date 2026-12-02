@@ -116,6 +116,13 @@ static void redraw(void *opaque,
 {
 	Console *s = opaque;
 	for (int i = 0; i < NN; i++) {
+#ifdef REDRAW_PARTIAL
+		/* leave out the slices with no line of y .. y + h - 1 in them */
+		int p0 = LCD_WIDTH * LCD_HEIGHT / NN * i;
+		int p1 = LCD_WIDTH * LCD_HEIGHT / NN * (i + 1) - 1;
+		if (p1 / LCD_WIDTH < y || p0 / LCD_WIDTH >= y + h)
+			continue;
+#endif
 		uint16_t *src = (uint16_t *) s->fb;
 		src += LCD_WIDTH * LCD_HEIGHT / NN * i;
 		memcpy(s->fb1, src, LCD_WIDTH * LCD_HEIGHT / NN * 2);
@@ -123,7 +130,9 @@ static void redraw(void *opaque,
 			 LCD_HEIGHT, LCD_WIDTH / NN * (i + 1),
 			 s->fb1);
 		vga_step(s->pc->vga);
+#ifndef REDRAW_NO_SLICE_DELAY
 		usleep(900);
+#endif
 	}
 }
 

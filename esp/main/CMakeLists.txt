@@ -2,7 +2,7 @@
 # pd: with pre-decoding.  Same meaning as in the top-level Makefile.
 if(NOT DEFINED USE_FAST)
     if(BOARD STREQUAL "olimexp4pc")
-        set(USE_FAST "pd")
+        set(USE_FAST "y")
     else()
         set(USE_FAST "n")
     endif()
@@ -76,6 +76,7 @@ set_source_files_properties("${CPU_SRC}" PROPERTIES COMPILE_FLAGS "-Wno-all -O3"
 set_source_files_properties("../../i8042.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../vga.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("../../pc.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
+set_source_files_properties("lcd_hdmi_lt8912b.c" PROPERTIES COMPILE_FLAGS "-O3")
 set_source_files_properties("../../ne2000.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../sb16.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../i8257.c" PROPERTIES COMPILE_FLAGS "-Wno-all")

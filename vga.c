@@ -1003,6 +1003,9 @@ static void vga_text_refresh(VGAState *s,
 
     ch_addr1 = (start_addr * 4);
     cursor_offset = (start_addr + cursor_offset) * 4;
+    /* scan lines of the screen drawn on in this pass: first to end - 1 */
+    int dirty_y0 = full_update ? 0 : fb_dev->height;
+    int dirty_y1 = full_update ? fb_dev->height : 0;
     
 #if 0
     printf("text refresh %dx%d font=%dx%d start_addr=0x%x line_offset=0x%x\n",
@@ -1144,11 +1147,14 @@ static void vga_text_refresh(VGAState *s,
         }
 #undef KLINE
 #endif
-//        if (cx_max >= cx_min) {
-//            redraw_func(opaque,
-//                        x1 + cx_min * cwidth, y1 + cy * cheight,
-//                        (cx_max - cx_min + 1) * cwidth, cheight);
-//        }
+#if !(defined(SCALE_3_2) || defined(SCALE_2_1) || defined(SWAPXY))
+        if (cx_max >= cx_min) {
+            if (y1 + top + first < dirty_y0)
+                dirty_y0 = y1 + top + first;
+            if (y1 + top + last > dirty_y1)
+                dirty_y1 = y1 + top + last;
+        }
+#endif
         ch_addr1 += line_offset;
     }
 #if defined(SCALE_3_2) || defined(SCALE_2_1) || defined(SWAPXY)
@@ -1157,8 +1163,13 @@ static void vga_text_refresh(VGAState *s,
     if (cxend > width) cxend = width;
     stride = (cxend - cxbegin) * cwidth * (BPP / 8);
     }
+    dirty_y0 = 0;
+    dirty_y1 = fb_dev->height;
 #endif
-    redraw_func(opaque, 0, 0, fb_dev->width, fb_dev->height);
+    /* only the lines that changed, and no call when none did: the caller
+       can leave the rest of the picture alone */
+    if (dirty_y1 > dirty_y0)
+        redraw_func(opaque, 0, dirty_y0, fb_dev->width, dirty_y1 - dirty_y0);
 }
 
 static void vga_graphic_refresh(VGAState *s,

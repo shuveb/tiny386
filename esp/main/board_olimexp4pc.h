@@ -5,7 +5,11 @@
 // 32MB PSRAM on board; leave room for the HDMI frame buffer (2.8MB) and the
 // heap.  16MB guest RAM plus VGA and the frame buffer take about 18.5MB; the
 // pre-decoding fast path (USE_FAST=pd) needs about 3MB more.
+#ifdef FAST_PD
 #define PSRAM_ALLOC_LEN (24 * 1024 * 1024)
+#else
+#define PSRAM_ALLOC_LEN (20 * 1024 * 1024)
+#endif
 
 // Log FreeRTOS task CPU time, stacks and heap every 10s (sysmon.c).
 #define SYSMON_PERIOD_MS 10000
@@ -18,7 +22,14 @@
 // board).  The emulator renders an 800x600 RGB565 picture, landscape (no
 // SWAPXY); lcd_hdmi_lt8912b.c converts it and centres it in the HDMI frame.
 #define BPP 16
-#define FULL_UPDATE
+// FULL_UPDATE is not set: text cells are redrawn only when they change.
+// redraw() waits 0.9ms after every slice, which usleep() does busily: 29ms a
+// frame.  The HDMI frame buffer needs no such pause.
+#define REDRAW_NO_SLICE_DELAY
+// redraw() pushes only the slices holding lines the VGA code says it drew
+// on.  Reading the whole picture out of PSRAM every frame slows the emulated
+// CPU by more than 10% at 30 frames a second (see PERFORMANCE.md).
+#define REDRAW_PARTIAL
 #define USE_LCD_HDMI_LT8912B
 #define LCD_WIDTH 800
 #define LCD_HEIGHT 600

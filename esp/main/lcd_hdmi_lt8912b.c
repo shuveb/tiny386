@@ -21,6 +21,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -28,6 +30,7 @@
 #include "esp_err.h"
 #include "esp_check.h"
 #include "esp_cache.h"
+#include "esp_timer.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -45,6 +48,9 @@
 
 #if LCD_WIDTH > HDMI_H_RES || LCD_HEIGHT > HDMI_V_RES
 #error "lcd_hdmi_lt8912b.c: LCD_WIDTH x LCD_HEIGHT must fit in 1280x720"
+#endif
+#if (LCD_WIDTH * LCD_HEIGHT / 32 * 2) % 8
+#error "lcd_hdmi_lt8912b.c: a slice must be a whole number of 64-bit words"
 #endif
 #if BPP != 16
 #error "lcd_hdmi_lt8912b.c: the emulator has to render RGB565 (BPP 16)"
@@ -66,8 +72,28 @@
 
 static const char *TAG = "hdmi";
 static uint8_t *hdmi_fb;
+/* What each slice held when it was last converted (see slice_hash()). */
+static uint64_t slice_seen[FB_SLICES];
+static bool slice_seen_valid[FB_SLICES];
+/* Totals for sysmon.c: slices redraw() pushed, slices converted, time in
+ * lcd_draw() and in pc_vga_step() (render, copy and lcd_draw()). */
+uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
 
 void pc_vga_step(void *o);
+
+/*
+ * 64-bit hash of a slice.  Every step is a bijection of h for a given word,
+ * so a slice that differs in one word always hashes differently; other
+ * changes collide with probability 2^-64.
+ */
+static uint64_t slice_hash(const void *p, int bytes)
+{
+	const uint64_t *w = p;
+	uint64_t h = 0x9e3779b97f4a7c15ull;
+	for (int i = 0; i < bytes / 8; i++)
+		h = (h ^ w[i]) * 0xff51afd7ed558ccdull;
+	return h;
+}
 
 /*
  * redraw() in esp_main.c calls this once per slice with a copy of
@@ -75,6 +101,10 @@ void pc_vga_step(void *o);
  * y_start = LCD_WIDTH / NN * i.  Convert them to RGB888 in the HDMI frame
  * buffer, then flush the touched lines out of the cache: the frame buffer
  * is in PSRAM and scanned out by DMA.
+ *
+ * Most of the picture is the same from one frame to the next, so a slice
+ * whose pixels hash to what they did the last time is left alone: that saves
+ * the conversion, the writes to PSRAM and the cache flush.
  */
 void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src)
 {
@@ -84,6 +114,17 @@ void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src)
 	int i = y_start / (LCD_WIDTH / FB_SLICES);
 	if (i < 0 || i >= FB_SLICES)
 		return;
+
+	int64_t t0 = esp_timer_get_time();
+	hdmi_stat_slices++;
+	uint64_t h = slice_hash(src, SLICE_PIXELS * 2);
+	if (slice_seen_valid[i] && slice_seen[i] == h) {
+		hdmi_stat_us += esp_timer_get_time() - t0;
+		return;
+	}
+	hdmi_stat_drawn++;
+	slice_seen[i] = h;
+	slice_seen_valid[i] = true;
 
 	const uint16_t *s = src;
 	int p = SLICE_PIXELS * i;		/* first pixel of the slice */
@@ -115,6 +156,7 @@ void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src)
 			(y1 - y0 + 1) * HDMI_H_RES * HDMI_BPP,
 			ESP_CACHE_MSYNC_FLAG_DIR_C2M |
 			ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+	hdmi_stat_us += esp_timer_get_time() - t0;
 }
 
 static esp_err_t hdmi_get_i2c_bus(i2c_master_bus_handle_t *bus)
@@ -230,7 +272,17 @@ void vga_task(void *arg)
 	vTaskPrioritySet(NULL, 5);
 	esp_lcd_panel_handle_t panel = NULL;
 	ESP_ERROR_CHECK(hdmi_init(&panel));
-	vTaskPrioritySet(NULL, 0);
+	/*
+	 * Above the idle task: IDF builds FreeRTOS with configIDLE_SHOULD_YIELD
+	 * 0, so a task of priority 0 takes turns with the idle task, a tick
+	 * each, and a refresh took twice as long as the work in it.  The
+	 * audio task was created with priority 0 as well; put it above this
+	 * one, which waits busily between slices (usleep() in redraw()).
+	 */
+	vTaskPrioritySet(NULL, 1);
+	TaskHandle_t audio = xTaskGetHandle("i2s_task");
+	if (audio)
+		vTaskPrioritySet(audio, 2);
 
 	void *fb = NULL;
 	ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb));
@@ -253,7 +305,9 @@ void vga_task(void *arg)
 			    portMAX_DELAY);
 
 	while (1) {
+		int64_t t0 = esp_timer_get_time();
 		pc_vga_step(globals.pc);
+		hdmi_stat_step_us += esp_timer_get_time() - t0;
 		vTaskDelay(10 / portTICK_PERIOD_MS);
 	}
 }

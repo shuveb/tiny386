@@ -93,6 +93,18 @@ static void sysmon_task(void *arg)
 			(unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#ifdef USE_LCD_HDMI_LT8912B
+		{
+			// totals kept by lcd_hdmi_lt8912b.c
+			extern uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
+			static uint32_t n0, d0, u0, r0;
+			uint32_t ns = hdmi_stat_slices, d = hdmi_stat_drawn, u = hdmi_stat_us, r = hdmi_stat_step_us;
+			fprintf(stderr, "sysmon:   video %u slices pushed, %u converted, %u ms in vga step (%u in lcd_draw)\n",
+				(unsigned) (ns - n0), (unsigned) (d - d0),
+				(unsigned) ((r - r0) / 1000), (unsigned) ((u - u0) / 1000));
+			n0 = ns; d0 = d; u0 = u; r0 = r;
+		}
+#endif
 		for (int i = 0; i < n; i++) {
 			// percent of one core, in tenths
 			unsigned p = (unsigned) ((uint64_t) st[i].ulRunTimeCounter * 1000 / dt);
