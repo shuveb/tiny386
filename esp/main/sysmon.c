@@ -103,7 +103,26 @@ static void sysmon_task(void *arg)
 				(unsigned) (ns - n0), (unsigned) (d - d0),
 				(unsigned) ((r - r0) / 1000), (unsigned) ((u - u0) / 1000));
 			n0 = ns; d0 = d; u0 = u; r0 = r;
+#ifdef REDRAW_DIRECT
+			extern uint32_t hdmi_stat_lines, hdmi_stat_sync_us, hdmi_stat_pixels;
+			static uint32_t hl0, hs0, hp0;
+			uint32_t hl = hdmi_stat_lines, hs = hdmi_stat_sync_us, hp = hdmi_stat_pixels;
+			fprintf(stderr, "sysmon:   video direct: %u lines converted in the calls above, %u ms of it cache flush, %u thousand pixels\n",
+				(unsigned) (hl - hl0), (unsigned) ((hs - hs0) / 1000), (unsigned) ((hp - hp0) / 1000));
+			hl0 = hl; hs0 = hs; hp0 = hp;
+#endif
 		}
+#ifdef VGA_LINE_TRACK
+		{
+			// totals kept by vga.c, graphics modes only
+			extern uint32_t vga_stat_frames, vga_stat_whole, vga_stat_lines;
+			static uint32_t f0, w0, l0;
+			uint32_t f = vga_stat_frames, w = vga_stat_whole, l = vga_stat_lines;
+			fprintf(stderr, "sysmon:   graphics %u pictures looked at, %u drawn whole, %u lines drawn\n",
+				(unsigned) (f - f0), (unsigned) (w - w0), (unsigned) (l - l0));
+			f0 = f; w0 = w; l0 = l;
+		}
+#endif
 #endif
 		for (int i = 0; i < n; i++) {
 			// percent of one core, in tenths

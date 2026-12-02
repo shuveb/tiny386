@@ -111,10 +111,27 @@ Console *console_init(int width, int height)
 }
 
 void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src);
+#ifdef REDRAW_DIRECT
+void lcd_draw_lines(const void *fb, int x, int y, int w, int h);
+/* lines between two steps of the retrace state, about a slice */
+#define REDRAW_DIRECT_LINES (LCD_HEIGHT / NN)
+#endif
 static void redraw(void *opaque,
 		   int x, int y, int w, int h)
 {
 	Console *s = opaque;
+#ifdef REDRAW_DIRECT
+	/* the display driver reads the changed part of lines y .. y + h - 1
+	   from the picture itself: no copy and no slices */
+	while (h > 0) {
+		int n = h < REDRAW_DIRECT_LINES ? h : REDRAW_DIRECT_LINES;
+		lcd_draw_lines(s->fb, x, y, w, n);
+		vga_step(s->pc->vga);
+		y += n;
+		h -= n;
+	}
+	return;
+#endif
 	for (int i = 0; i < NN; i++) {
 #ifdef REDRAW_PARTIAL
 		/* leave out the slices with no line of y .. y + h - 1 in them */

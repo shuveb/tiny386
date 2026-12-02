@@ -30,6 +30,18 @@
 // on.  Reading the whole picture out of PSRAM every frame slows the emulated
 // CPU by more than 10% at 30 frames a second (see PERFORMANCE.md).
 #define REDRAW_PARTIAL
+// redraw() hands the changed lines of the picture to the HDMI driver, which
+// converts them where they are: no copy to a slice buffer, no hash.
+#define REDRAW_DIRECT
+// Graphics modes: draw and push only the lines whose video memory changed
+// (vga.c).
+#define VGA_LINE_TRACK
+// Print "vga: mode N" on the console when the screen goes blank (0), to text
+// (1) or to graphics (2); dos/bench.sh waits for it.
+#define VGA_LOG_MODE
+// Graphics modes are drawn at most this many times a second (vga.c).  Each
+// picture is read whole from PSRAM, which slows the emulated CPU down.
+#define VGA_GRAPHIC_FPS_CAP 10
 #define USE_LCD_HDMI_LT8912B
 #define LCD_WIDTH 800
 #define LCD_HEIGHT 600

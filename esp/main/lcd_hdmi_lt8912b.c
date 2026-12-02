@@ -159,6 +159,94 @@ void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src)
 	hdmi_stat_us += esp_timer_get_time() - t0;
 }
 
+/* Four pixels a step with word writes: 5% less time than a byte at a time.
+ * Most of the time is the writes to the frame buffer in PSRAM either way. */
+#define HDMI_CONVERT_WORDS
+#if (LCD_WIDTH % 4) || ((HDMI_X_OFF * HDMI_BPP) % 4) || ((HDMI_H_RES * HDMI_BPP) % 4)
+#undef HDMI_CONVERT_WORDS
+#endif
+/* An RGB565 pixel as B, G, R bytes from the lowest up, each widened by
+ * repeating its top bits. */
+static inline uint32_t rgb565_to_888(uint32_t c)
+{
+	uint32_t v = ((c & 0x1f) << 3) | ((c & 0x7e0) << 5) | ((c & 0xf800) << 8);
+	return v | ((v >> 5) & 0x070007) | ((v >> 6) & 0x000300);
+}
+
+/*
+ * redraw() calls this instead of lcd_draw() when REDRAW_DIRECT is defined:
+ * convert columns x .. x + w - 1 of lines y .. y + h - 1 of the emulator's picture (fb, RGB565,
+ * LCD_WIDTH x LCD_HEIGHT) and flush them.  The caller only names lines
+ * that were drawn on, so nothing is compared here.
+ */
+uint32_t hdmi_stat_lines, hdmi_stat_sync_us, hdmi_stat_pixels;
+void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
+{
+	if (!hdmi_fb)
+		return;
+	if (y < 0) {
+		h += y;
+		y = 0;
+	}
+	if (h > LCD_HEIGHT - y)
+		h = LCD_HEIGHT - y;
+	/* whole groups of four pixels, for the word loop */
+	w += x & 3;
+	x &= ~3;
+	w = (w + 3) & ~3;
+	if (x < 0) {
+		w += x;
+		x = 0;
+	}
+	if (w > LCD_WIDTH - x)
+		w = LCD_WIDTH - x;
+	if (h <= 0 || w <= 0)
+		return;
+
+	int64_t t0 = esp_timer_get_time();
+	hdmi_stat_slices++;
+	hdmi_stat_lines += h;
+	hdmi_stat_pixels += w * h;
+	for (int l = y; l < y + h; l++) {
+		const uint16_t *s = (const uint16_t *) fb + l * LCD_WIDTH + x;
+		uint8_t *d = hdmi_fb +
+			((l + HDMI_Y_OFF) * HDMI_H_RES + HDMI_X_OFF + x) * HDMI_BPP;
+#ifdef HDMI_CONVERT_WORDS
+		/* four pixels, 12 bytes, as three words: a row of the picture
+		   starts on a word in both buffers */
+		uint32_t *dw = (uint32_t *) d;
+		for (int k = 0; k < w / 4; k++) {
+			uint32_t v0 = rgb565_to_888(s[0]);
+			uint32_t v1 = rgb565_to_888(s[1]);
+			uint32_t v2 = rgb565_to_888(s[2]);
+			uint32_t v3 = rgb565_to_888(s[3]);
+			dw[0] = v0 | (v1 << 24);
+			dw[1] = (v1 >> 8) | (v2 << 16);
+			dw[2] = (v2 >> 16) | (v3 << 8);
+			s += 4;
+			dw += 3;
+		}
+#else
+		for (int k = 0; k < w; k++) {
+			uint32_t c = *s++;
+			uint32_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f;
+			d[0] = (b << 3) | (b >> 2);
+			d[1] = (g << 2) | (g >> 4);
+			d[2] = (r << 3) | (r >> 2);
+			d += HDMI_BPP;
+		}
+#endif
+	}
+	int64_t t1 = esp_timer_get_time();
+	esp_cache_msync(hdmi_fb + (y + HDMI_Y_OFF) * HDMI_H_RES * HDMI_BPP,
+			h * HDMI_H_RES * HDMI_BPP,
+			ESP_CACHE_MSYNC_FLAG_DIR_C2M |
+			ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+	int64_t t2 = esp_timer_get_time();
+	hdmi_stat_sync_us += t2 - t1;
+	hdmi_stat_us += t2 - t0;
+}
+
 static esp_err_t hdmi_get_i2c_bus(i2c_master_bus_handle_t *bus)
 {
 	/* i2s.c already created the bus for the ES8311 on the same pins. */

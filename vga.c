@@ -44,11 +44,37 @@
 /* 0 draws them the way every other mode is drawn, pixel by pixel */
 int vga_planar_fast = 1;
 
+/* Draw only the lines of a graphics picture whose bytes of video memory
+   have changed, and tell the redraw callback which lines those were: see
+   vga_graphic_refresh().  For a screen that is costly to draw on and to
+   push out. */
+#if BPP == 16 && defined(VGA_LINE_TRACK) && \
+    !defined(SCALE_3_2) && !defined(SCALE_2_1) && !defined(SWAPXY) && \
+    !defined(HOST_WORDS_BIGENDIAN)
+#define VGA_LINES
+#define VGA_LINE_NONE 0     /* nothing is known about the line */
+#define VGA_LINE_OWN 1      /* drawn from the bytes kept for it */
+#define VGA_LINE_DUP 2      /* drawn from the line above's bytes */
+/* totals for a monitor: pictures looked at, of those drawn whole, lines
+   drawn */
+uint32_t vga_stat_frames, vga_stat_whole, vga_stat_lines;
+struct vga_line_key {
+    int w, h, i0, xdiv, bpp, shift_control, pan, plane_mask, comp_ntsc;
+    int split_after, split_pan;
+    uint32_t line_bytes;
+    uint32_t palette[256];
+};
+#endif
+
 #ifdef BUILD_ESP32
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 void *pcmalloc(long size);
 #define RETRACE_INTERVAL_US 5000
+/* malloc() only has the small internal heap */
+#define line_malloc(n) heap_caps_malloc(n, MALLOC_CAP_SPIRAM)
 #else
+#define line_malloc malloc
 #define IRAM_ATTR
 #define pcmalloc malloc
 #define RETRACE_INTERVAL_US 15000
@@ -183,6 +209,20 @@ struct VGAState {
     uint32_t seen_palette[16];
 #endif
 
+    uint32_t last_font_sum;     /* see vga_text_refresh() */
+    int font_check_count;
+
+#ifdef VGA_LINES
+    /* What each line of the screen was last drawn from in a graphics
+       mode: see vga_graphic_refresh(). */
+    uint8_t *line_copy;     /* its bytes of video memory, line_bytes a line */
+    uint8_t *line_kind;     /* VGA_LINE_NONE, _OWN or _DUP for each line */
+    size_t line_copy_size;
+    int line_rows;
+    bool line_valid;        /* the screen shows what they say */
+    struct vga_line_key line_key;
+#endif
+
 #if defined(SCALE_3_2) || defined(SCALE_2_1) || defined(SWAPXY)
 #ifndef LCD_WIDTH
 #define LCD_WIDTH 2048
@@ -209,6 +249,9 @@ static void vga_clear_screen(VGAState *s)
     simplefb_clear(s->fb_dev);
 #ifdef VGA_PLANAR_FAST
     s->seen_valid = false;
+#endif
+#ifdef VGA_LINES
+    s->line_valid = false;
 #endif
 }
 
@@ -830,9 +873,13 @@ static void vga_text_refresh(VGAState *s,
     uint32_t fgcol, bgcol, cursor_offset, cursor_start, cursor_end;
     uint32_t now = get_uticks();
     int blink_changed = 0;
+    /* the cursor's cell is drawn again only when the cursor goes on or
+       off (a cursor that moved is seen further down) */
+    int cursor_changed = 0;
     if (after_eq(now, s->cursor_blink_time)) {
         s->cursor_blink_time = now + 133333;
         s->cursor_visible_phase = !s->cursor_visible_phase;
+        cursor_changed = 1;
         /* characters blink at half the cursor's rate, as on a VGA */
         if (s->cursor_visible_phase) {
             s->blink_visible = !s->blink_visible;
@@ -868,7 +915,8 @@ static void vga_text_refresh(VGAState *s,
     }
     if (!blink)
         blink_changed = 0;
-    (void) blink_changed;   /* not looked at with FULL_UPDATE */
+    (void) blink_changed;
+    (void) cursor_changed;   /* not looked at with FULL_UPDATE */
 
     vga_ram = s->vga_ram;
 
@@ -876,6 +924,27 @@ static void vga_text_refresh(VGAState *s,
     uint32_t v = s->sr[0x3];
     font_base[0] = vga_ram + (((v >> 4) & 1) | ((v << 1) & 6)) * 8192 * 4 + 2;
     font_base[1] = vga_ram + (((v >> 5) & 1) | ((v >> 1) & 6)) * 8192 * 4 + 2;
+#ifndef FULL_UPDATE
+    /* A cell is drawn again only when its character changes, so a font
+       loaded while its characters are on the screen (a mode set loads it
+       after the text is cleared) would leave them in the old shapes.  The
+       fonts are summed every eighth picture, and all is drawn again when
+       the sum is another. */
+    if (++s->font_check_count >= 8) {
+        s->font_check_count = 0;
+        uint32_t sum = v;
+        for (int f = 0; f < (font_base[0] == font_base[1] ? 1 : 2); f++)
+            for (int c = 0; c < 256; c++) {
+                const uint8_t *g = font_base[f] + 32 * 4 * c;
+                for (int r = 0; r < 32; r++)
+                    sum = (sum ^ g[4 * r]) * 0x01000193u;
+            }
+        if (sum != s->last_font_sum) {
+            s->last_font_sum = sum;
+            full_update = 1;
+        }
+    }
+#endif
     
     line_offset = s->cr[0x13];
     line_offset <<= 3;
@@ -1049,7 +1118,8 @@ static void vga_text_refresh(VGAState *s,
 #ifdef FULL_UPDATE
             if (1) {
 #else
-            if (full_update || ch_attr != s->last_ch_attr[cy * width + cx] || cursor_offset == ch_addr ||
+            if (full_update || ch_attr != s->last_ch_attr[cy * width + cx] ||
+                (cursor_changed && cursor_offset == ch_addr) ||
                 (blink_changed && (ch_attr & 0x8000))) {
                 s->last_ch_attr[cy * width + cx] = ch_attr;
 #endif
@@ -1176,6 +1246,15 @@ static void vga_graphic_refresh(VGAState *s,
                                 SimpleFBDrawFunc *redraw_func, void *opaque,
                                 int full_update)
 {
+#ifdef VGA_GRAPHIC_FPS_CAP
+    /* Drawing a graphics picture reads and writes the whole of it, which
+       slows the emulated CPU down: do it at most this often. */
+    static uint32_t next_time;
+    uint32_t now = get_uticks();
+    if (!full_update && !after_eq(now, next_time))
+        return;
+    next_time = now + 1000000 / VGA_GRAPHIC_FPS_CAP;
+#endif
     FBDevice *fb_dev = s->fb_dev;
     int w = (s->cr[0x01] + 1) * 8;
     int h = s->cr[0x12] |
@@ -1398,6 +1477,78 @@ static void vga_graphic_refresh(VGAState *s,
         s->seen_cols = s->seen_rows = 0;
     }
 #endif
+#ifdef VGA_LINES
+    /*
+     * The bytes of video memory each line was drawn from are kept
+     * (s->line_copy).  A line whose bytes are what they were is on the
+     * screen already and is passed over.
+     * Where a row is drawn more than once (mode 13h draws each twice) only
+     * the first line of it is kept and compared; the others follow it.
+     * The lines drawn are told to the redraw callback, which is not
+     * called at all for a picture that has not changed.
+     *
+     * As with s->seen above, this holds only while nothing else draws on
+     * the screen (full_update, vga_clear_screen) and nothing else that
+     * decides a pixel changes: all of that is in the key compared here.
+     */
+    bool lines = h > 0 && line_bytes > 0;
+    bool lines_trust = false;
+    int top = h < fb_dev->height ? (fb_dev->height - h) / 2 : 0;
+    int run_y0 = -1;    /* first of the changed lines not yet passed on */
+    int run_x0 = 0, run_x1 = 0;     /* and the columns that changed in them */
+    int prev_px0 = 0, prev_px1 = 0;
+    int left = w < fb_dev->width ? (fb_dev->width - w) / 2 : 0;
+    /* a byte of video memory is one pixel (two at half the dot clock) */
+    bool byte_pixels = shift_control >= 2 && bpp == 8 && pan == 0;
+    uint32_t prev_addr = 0xffffffffu;  /* no line above */
+    int prev_pan = -1;
+    bool prev_changed = true;
+    if (lines && (s->line_copy_size < (size_t) line_bytes * h ||
+                  s->line_rows < h)) {
+        free(s->line_copy);
+        free(s->line_kind);
+        s->line_copy = line_malloc((size_t) line_bytes * h);
+        s->line_kind = line_malloc(h);
+        s->line_valid = false;
+        if (!s->line_copy || !s->line_kind) {
+            free(s->line_copy);
+            free(s->line_kind);
+            s->line_copy = NULL;
+            s->line_kind = NULL;
+            s->line_copy_size = 0;
+            s->line_rows = 0;
+            lines = false;
+        } else {
+            s->line_copy_size = (size_t) line_bytes * h;
+            s->line_rows = h;
+        }
+    }
+    if (lines) {
+        static struct vga_line_key key;     /* too big for the stack */
+        memset(&key, 0, sizeof(key));
+        key.w = w;
+        key.h = h;
+        key.i0 = i0;
+        key.xdiv = xdiv;
+        key.bpp = bpp;
+        key.shift_control = shift_control;
+        key.pan = pan;
+        key.plane_mask = plane_mask;
+        key.comp_ntsc = s->comp_ntsc;
+        key.split_after = split_after;
+        key.split_pan = s->ar[0x10] & 0x20;
+        key.line_bytes = line_bytes;
+        if (bpp <= 8)
+            memcpy(key.palette, palette,
+                   (bpp == 8 ? 256 : 16) * sizeof(uint32_t));
+        lines_trust = s->line_valid && !full_update &&
+            !memcmp(&key, &s->line_key, sizeof(key));
+        if (!lines_trust)
+            memcpy(&s->line_key, &key, sizeof(key));
+        vga_stat_frames++;
+        vga_stat_whole += !lines_trust;
+    }
+#endif
     for (int y = 0; y < h; y++) {
         uint32_t addr = addr1;
         if (!(s->cr[0x17] & 1)) {
@@ -1425,6 +1576,110 @@ static void vga_graphic_refresh(VGAState *s,
 #endif
             x0 = w;
         }
+
+#ifdef VGA_LINES
+        if (lines) {
+            uint16_t *d = (uint16_t *) (fb_dev->fb_data +
+                                        (BPP / 8) * (y * fb_dev->width) + i0);
+            bool changed = true;
+            bool dup = false;
+            /* the pixels of the line that changed: px0 to px1 - 1 */
+            int px0 = 0, px1 = w;
+            if (x0) {
+                /* a black line: nothing to compare it with */
+                s->line_kind[y] = VGA_LINE_NONE;
+                prev_addr = 0xffffffffu;
+            } else if (addr == prev_addr && pan == prev_pan) {
+                /* the line above again */
+                dup = true;
+                if (!lines_trust || s->line_kind[y] != VGA_LINE_DUP) {
+                    changed = true;
+                } else {
+                    changed = prev_changed;
+                    px0 = prev_px0;
+                    px1 = prev_px1;
+                }
+                s->line_kind[y] = VGA_LINE_DUP;
+            } else {
+                uint8_t *copy = s->line_copy + (size_t) y * line_bytes;
+                const uint8_t *now = vram + addr;
+                /* the bytes decide, wherever they are: a program that
+                   shows one page of video memory while it draws on
+                   another moves every line at each picture */
+                if (!lines_trust || s->line_kind[y] != VGA_LINE_OWN) {
+                    changed = true;
+                    memcpy(copy, now, line_bytes);
+                    s->line_kind[y] = VGA_LINE_OWN;
+                } else if (!memcmp(copy, now, line_bytes)) {
+                    changed = false;
+                } else {
+                    /* the first and the last byte that differ */
+                    uint32_t b0 = 0, b1 = line_bytes;
+                    while (copy[b0] == now[b0])
+                        b0++;
+                    while (copy[b1 - 1] == now[b1 - 1])
+                        b1--;
+                    memcpy(copy + b0, now + b0, b1 - b0);
+                    if (byte_pixels) {
+                        /* a byte a pixel: the columns are known */
+                        px0 = b0 * xdiv;
+                        px1 = b1 * xdiv;
+                        if (px1 > w)
+                            px1 = w;
+                    }
+                }
+                prev_addr = addr;
+                prev_pan = pan;
+                prev_changed = changed;
+                prev_px0 = px0;
+                prev_px1 = px1;
+            }
+            if (changed) {
+                vga_stat_lines++;
+                if (run_y0 < 0) {
+                    run_y0 = y;
+                    run_x0 = px0;
+                    run_x1 = px1;
+                } else {
+                    if (px0 < run_x0)
+                        run_x0 = px0;
+                    if (px1 > run_x1)
+                        run_x1 = px1;
+                }
+                if (dup) {
+                    memcpy(d + px0, d + px0 - fb_dev->width,
+                           (BPP / 8) * (px1 - px0));
+                    x0 = w;
+                } else if (!x0 && byte_pixels) {
+                    /* 256 colours: a byte a pixel, twice as wide at
+                       half the dot clock */
+                    const uint8_t *src = vram + addr;
+                    if (xdiv == 2) {
+                        int x = px0 / 2;
+                        for (; x < px1 / 2; x++) {
+                            uint16_t px = palette[src[x]];
+                            d[2 * x] = px;
+                            d[2 * x + 1] = px;
+                        }
+                        if (px1 & 1)    /* the last pixel of an odd width */
+                            d[px1 - 1] = palette[src[x]];
+                    } else {
+                        for (int x = px0; x < px1; x++)
+                            d[x] = palette[src[x]];
+                    }
+                    x0 = w;
+                }
+            } else {
+                x0 = w;     /* on the screen already */
+                /* the changed lines above this one are complete: pass
+                   them on (a picture drawn whole goes at the end) */
+                if (run_y0 >= 0 && lines_trust)
+                    redraw_func(opaque, left + run_x0, top + run_y0,
+                                run_x1 - run_x0, y - run_y0);
+                run_y0 = -1;
+            }
+        }
+#endif
 
 #ifdef VGA_PLANAR_FAST
         /* a line in video memory (x0 0), whose words are aligned */
@@ -1666,6 +1921,16 @@ static void vga_graphic_refresh(VGAState *s,
     /* every line of the screen is now what s->seen says, or not */
     s->seen_valid = fast;
 #endif
+#ifdef VGA_LINES
+    s->line_valid = lines;
+    if (lines && lines_trust) {
+        /* only the lines drawn, and nothing for an unchanged picture */
+        if (run_y0 >= 0)
+            redraw_func(opaque, left + run_x0, top + run_y0,
+                        run_x1 - run_x0, h - run_y0);
+        return;
+    }
+#endif
     redraw_func(opaque, 0, 0, fb_dev->width, fb_dev->height);
 }
 
@@ -1709,6 +1974,10 @@ void vga_refresh(VGAState *s,
 
     if (graphic_mode != s->graphic_mode) {
         s->graphic_mode = graphic_mode;
+#ifdef VGA_LOG_MODE
+        /* for a test script to follow: 0 blank, 1 text, 2 graphics */
+        fprintf(stderr, "vga: mode %d\n", graphic_mode);
+#endif
         full_update = 1;
         s->cursor_blink_time = get_uticks();
         vga_clear_screen(s);
