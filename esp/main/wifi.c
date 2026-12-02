@@ -1,3 +1,4 @@
+#ifndef NO_WIFI
 /* Simple WiFi Example
 
    This example code is in the Public Domain (or CC0 licensed, at your option.)
@@ -253,3 +254,4 @@ void wifi_main(const char *ssid, const char *pass)
 	wifi_init_sta(ssid, pass);
 	xTaskCreatePinnedToCore(server_thread, "wifi", 4096, NULL, 1, NULL, 0);
 }
+#endif /* NO_WIFI */

@@ -1,0 +1,260 @@
+#ifdef USE_LCD_HDMI_LT8912B
+/*
+ * HDMI output through the LT8912B MIPI-DSI to HDMI bridge
+ * (Olimex ESP32-P4-PC).
+ *
+ * Bring-up sequence and timings follow the Olimex board demo
+ * (https://github.com/OLIMEX/ESP32-P4-PC, SOFTWARE/ESP-IDF/p4_board_demo).
+ *
+ * HDMI runs at 1280x720@60Hz with an RGB888 frame buffer.  The VGA renderer
+ * draws RGB565 into its own LCD_WIDTH x LCD_HEIGHT buffer; lcd_draw()
+ * converts it and puts it in the middle of the HDMI picture.
+ *
+ * Things found on the board (IDF 6.0.3):
+ *  - The frame buffer has to be RGB888.  Letting the DSI bridge convert
+ *    RGB565 to RGB888 (in_color_format != out_color_format) gives no
+ *    picture.
+ *  - The I2C bus is shared with the ES8311 and created by i2s.c with a
+ *    glitch filter.  With that filter the LT8912B register writes get
+ *    corrupted at 400kHz; 100kHz is reliable.
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_err.h"
+#include "esp_check.h"
+#include "esp_cache.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_lt8912b.h"
+#include "esp_ldo_regulator.h"
+#include "driver/i2c_master.h"
+
+#include "common.h"
+
+/* HDMI mode: 1280x720@60Hz, 80MHz pixel clock (validated by Olimex) */
+#define HDMI_H_RES  1280
+#define HDMI_V_RES  720
+#define HDMI_BPP    3   /* RGB888, stored B,G,R */
+#define HDMI_FB_BYTES (HDMI_H_RES * HDMI_V_RES * HDMI_BPP)
+
+#if LCD_WIDTH > HDMI_H_RES || LCD_HEIGHT > HDMI_V_RES
+#error "lcd_hdmi_lt8912b.c: LCD_WIDTH x LCD_HEIGHT must fit in 1280x720"
+#endif
+#if BPP != 16
+#error "lcd_hdmi_lt8912b.c: the emulator has to render RGB565 (BPP 16)"
+#endif
+
+/* Where the emulator picture sits in the HDMI frame */
+#define HDMI_X_OFF  ((HDMI_H_RES - LCD_WIDTH) / 2)
+#define HDMI_Y_OFF  ((HDMI_V_RES - LCD_HEIGHT) / 2)
+
+#define HDMI_DSI_LANE_NUM           2
+#define HDMI_DSI_LANE_BITRATE_MBPS  1500
+#define HDMI_DSI_PHY_LDO_CHAN       3     /* LDO_VO3 -> VDD_MIPI_DPHY */
+#define HDMI_DSI_PHY_LDO_MV         2500
+#define HDMI_I2C_SPEED_HZ           100000
+
+/* Must match NN in esp_main.c: redraw() pushes the frame in NN slices. */
+#define FB_SLICES 32
+#define SLICE_PIXELS (LCD_WIDTH * LCD_HEIGHT / FB_SLICES)
+
+static const char *TAG = "hdmi";
+static uint8_t *hdmi_fb;
+
+void pc_vga_step(void *o);
+
+/*
+ * redraw() in esp_main.c calls this once per slice with a copy of
+ * SLICE_PIXELS consecutive RGB565 pixels of the emulator frame buffer and
+ * y_start = LCD_WIDTH / NN * i.  Convert them to RGB888 in the HDMI frame
+ * buffer, then flush the touched lines out of the cache: the frame buffer
+ * is in PSRAM and scanned out by DMA.
+ */
+void lcd_draw(int x_start, int y_start, int x_end, int y_end, void *src)
+{
+	(void)x_start; (void)x_end; (void)y_end;
+	if (!hdmi_fb)
+		return;
+	int i = y_start / (LCD_WIDTH / FB_SLICES);
+	if (i < 0 || i >= FB_SLICES)
+		return;
+
+	const uint16_t *s = src;
+	int p = SLICE_PIXELS * i;		/* first pixel of the slice */
+	int n = SLICE_PIXELS;
+	int y0 = p / LCD_WIDTH;
+	int y1 = (p + n - 1) / LCD_WIDTH;
+
+	while (n > 0) {
+		int x = p % LCD_WIDTH;
+		int y = p / LCD_WIDTH;
+		int run = LCD_WIDTH - x;
+		if (run > n)
+			run = n;
+		uint8_t *d = hdmi_fb +
+			((y + HDMI_Y_OFF) * HDMI_H_RES + x + HDMI_X_OFF) * HDMI_BPP;
+		for (int k = 0; k < run; k++) {
+			uint32_t c = *s++;
+			uint32_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f;
+			d[0] = (b << 3) | (b >> 2);
+			d[1] = (g << 2) | (g >> 4);
+			d[2] = (r << 3) | (r >> 2);
+			d += HDMI_BPP;
+		}
+		p += run;
+		n -= run;
+	}
+
+	esp_cache_msync(hdmi_fb + (y0 + HDMI_Y_OFF) * HDMI_H_RES * HDMI_BPP,
+			(y1 - y0 + 1) * HDMI_H_RES * HDMI_BPP,
+			ESP_CACHE_MSYNC_FLAG_DIR_C2M |
+			ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
+static esp_err_t hdmi_get_i2c_bus(i2c_master_bus_handle_t *bus)
+{
+	/* i2s.c already created the bus for the ES8311 on the same pins. */
+	if (i2c_master_get_bus_handle(HDMI_I2C_NUM, bus) == ESP_OK && *bus)
+		return ESP_OK;
+
+	i2c_master_bus_config_t cfg = {
+		.i2c_port = HDMI_I2C_NUM,
+		.sda_io_num = HDMI_I2C_SDA,
+		.scl_io_num = HDMI_I2C_SCL,
+		.clk_source = I2C_CLK_SRC_DEFAULT,
+		.flags.enable_internal_pullup = true,
+	};
+	return i2c_new_master_bus(&cfg, bus);
+}
+
+static esp_err_t hdmi_init(esp_lcd_panel_handle_t *ret_panel)
+{
+	/* MIPI DPHY power */
+	static esp_ldo_channel_handle_t phy_pwr_chan;
+	esp_ldo_channel_config_t ldo_cfg = {
+		.chan_id = HDMI_DSI_PHY_LDO_CHAN,
+		.voltage_mv = HDMI_DSI_PHY_LDO_MV,
+	};
+	ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo_cfg, &phy_pwr_chan),
+			    TAG, "DSI PHY power");
+
+	esp_lcd_dsi_bus_handle_t dsi_bus;
+	esp_lcd_dsi_bus_config_t bus_config = {
+		.bus_id = 0,
+		.num_data_lanes = HDMI_DSI_LANE_NUM,
+		.phy_clk_src = 0,	/* driver default */
+		.lane_bit_rate_mbps = HDMI_DSI_LANE_BITRATE_MBPS,
+	};
+	ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &dsi_bus),
+			    TAG, "new DSI bus");
+
+	/* LT8912B control: three I2C slave addresses */
+	i2c_master_bus_handle_t i2c_bus = NULL;
+	ESP_RETURN_ON_ERROR(hdmi_get_i2c_bus(&i2c_bus), TAG, "I2C bus");
+
+	esp_lcd_panel_lt8912b_io_t io_all = { 0 };
+	esp_lcd_panel_io_i2c_config_t io_main =
+		LT8912B_IO_CFG(HDMI_I2C_SPEED_HZ, LT8912B_IO_I2C_MAIN_ADDRESS);
+	esp_lcd_panel_io_i2c_config_t io_cec =
+		LT8912B_IO_CFG(HDMI_I2C_SPEED_HZ, LT8912B_IO_I2C_CEC_ADDRESS);
+	esp_lcd_panel_io_i2c_config_t io_avi =
+		LT8912B_IO_CFG(HDMI_I2C_SPEED_HZ, LT8912B_IO_I2C_AVI_ADDRESS);
+	ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_bus, &io_main, &io_all.main),
+			    TAG, "IO main");
+	ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_bus, &io_cec, &io_all.cec_dsi),
+			    TAG, "IO cec");
+	ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_bus, &io_avi, &io_all.avi),
+			    TAG, "IO avi");
+
+	/* The DPI side and the LT8912B side are built from the same numbers;
+	 * the bridge needs equal totals. */
+	esp_lcd_dpi_panel_config_t dpi_config = {
+		.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_PLL_F160M,
+		.dpi_clock_freq_mhz = 80,
+		.virtual_channel = 0,
+		.in_color_format = LCD_COLOR_FMT_RGB888,
+		.num_fbs = 1,
+		.video_timing = {
+			.h_size = HDMI_H_RES,
+			.v_size = HDMI_V_RES,
+			.hsync_back_porch = LT8912B_1280X720_HBP,
+			.hsync_pulse_width = LT8912B_1280X720_HSW,
+			.hsync_front_porch = LT8912B_1280X720_HFP,
+			.vsync_back_porch = 13,
+			.vsync_pulse_width = 5,
+			.vsync_front_porch = 3,
+		},
+		.flags.disable_lp = true,
+	};
+
+	lt8912b_vendor_config_t vendor_config = {
+		.video_timing = ESP_LCD_LT8912B_VIDEO_TIMING_1280x720_60Hz(),
+		.mipi_config = {
+			.dsi_bus = dsi_bus,
+			.dpi_config = &dpi_config,
+			.lane_num = HDMI_DSI_LANE_NUM,
+		},
+	};
+	const esp_lcd_panel_dev_config_t panel_config = {
+		.bits_per_pixel = 24,
+		.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+		.reset_gpio_num = -1,	/* software reset */
+		.vendor_config = &vendor_config,
+	};
+
+	esp_lcd_panel_handle_t panel = NULL;
+	ESP_RETURN_ON_ERROR(esp_lcd_new_panel_lt8912b(&io_all, &panel_config, &panel),
+			    TAG, "new LT8912B panel");
+	ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "panel reset");
+	ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "panel init");
+
+	*ret_panel = panel;
+	return ESP_OK;
+}
+
+void vga_task(void *arg)
+{
+	int core_id = esp_cpu_get_core_id();
+	fprintf(stderr, "vga runs on core %d\n", core_id);
+
+	ESP_LOGI(TAG, "Init HDMI %dx%d@60Hz, picture %dx%d",
+		 HDMI_H_RES, HDMI_V_RES, LCD_WIDTH, LCD_HEIGHT);
+
+	/* Many short I2C transfers: do not let them wait for the tick. */
+	vTaskPrioritySet(NULL, 5);
+	esp_lcd_panel_handle_t panel = NULL;
+	ESP_ERROR_CHECK(hdmi_init(&panel));
+	vTaskPrioritySet(NULL, 0);
+
+	void *fb = NULL;
+	ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb));
+	memset(fb, 0, HDMI_FB_BYTES);
+	esp_cache_msync(fb, HDMI_FB_BYTES,
+			ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+	ESP_LOGI(TAG, "HDMI FB @ %p (%d bytes)", fb, HDMI_FB_BYTES);
+
+	hdmi_fb = fb;
+	globals.panel = panel;
+	/* globals.panel_fb stays NULL: the emulator renders RGB565 into its
+	 * own buffer and lcd_draw() converts. */
+
+	/* Signal i386_task that the panel is ready */
+	xEventGroupSetBits(global_event_group, BIT1);
+	xEventGroupWaitBits(global_event_group,
+			    BIT0,
+			    pdFALSE,
+			    pdFALSE,
+			    portMAX_DELAY);
+
+	while (1) {
+		pc_vga_step(globals.pc);
+		vTaskDelay(10 / portTICK_PERIOD_MS);
+	}
+}
+#endif /* USE_LCD_HDMI_LT8912B */

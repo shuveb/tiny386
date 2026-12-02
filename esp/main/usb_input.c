@@ -357,6 +357,12 @@ static void usb_lib_task(void *arg)
     const usb_host_config_t host_config = {
         .skip_phy_setup = false,
         .intr_flags = ESP_INTR_FLAG_LOWMED,
+#ifdef USB_HOST_FSLS_ONLY
+        // Run the high-speed port at full speed so that an on-board HS hub
+        // drops to FS too; the IDF hub driver has no transaction translator
+        // support, so FS/LS devices behind a HS hub are rejected otherwise.
+        .fsls_only = true,
+#endif
     };
 
     ESP_ERROR_CHECK(usb_host_install(&host_config));

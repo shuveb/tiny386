@@ -2,6 +2,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/sdmmc_host.h"
+#include "driver/gpio.h"
 #ifdef SD_SPI_MOSI
 #include "driver/i2c.h"
 #endif
@@ -62,6 +63,15 @@ void storage_init(void)
 	host.slot = SDMMC_HOST_SLOT_0;
 	host.init = &sdmmc_host_init_dummy;
 	host.deinit = &sdmmc_host_deinit_dummy;
+#endif
+#ifdef SD_SLOT
+	host.slot = SD_SLOT;
+#endif
+#ifdef SD_PWR_GPIO
+	// card VDD is behind a power switch
+	gpio_set_direction(SD_PWR_GPIO, GPIO_MODE_OUTPUT);
+	gpio_set_level(SD_PWR_GPIO, SD_PWR_ON_LEVEL);
+	vTaskDelay(pdMS_TO_TICKS(100));
 #endif
 
 	// For SoCs where the SD power can be supplied both via an internal or external (e.g. on-board LDO) power supply.
@@ -128,6 +138,15 @@ void storage_init(void)
 	host.slot = SDMMC_HOST_SLOT_0;
 	host.init = &sdmmc_host_init_dummy;
 	host.deinit = &sdmmc_host_deinit_dummy;
+#endif
+#ifdef SD_SLOT
+	host.slot = SD_SLOT;
+#endif
+#ifdef SD_PWR_GPIO
+	// card VDD is behind a power switch
+	gpio_set_direction(SD_PWR_GPIO, GPIO_MODE_OUTPUT);
+	gpio_set_level(SD_PWR_GPIO, SD_PWR_ON_LEVEL);
+	vTaskDelay(pdMS_TO_TICKS(100));
 #endif
 
 #ifdef SD_PWR_CTRL_LDO_IO_ID

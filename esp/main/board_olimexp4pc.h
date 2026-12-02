@@ -1,0 +1,60 @@
+// Olimex ESP32-P4-PC (ESP32-P4NRW32, 32MB PSRAM, 16MB flash, HDMI via LT8912B)
+// requires esp-idf v6.0.x
+#define BUILD_ESP32
+
+// 32MB PSRAM on board; leave room for the HDMI frame buffer and the heap.
+#define PSRAM_ALLOC_LEN (20 * 1024 * 1024)
+
+// XXX: ld reports "error: Total discarded sections size is X bytes"
+//#define IRAM_ATTR_CPU_EXEC1 IRAM_ATTR
+#define IRAM_ATTR_CPU_EXEC1
+
+// HDMI output is 1280x720@60Hz RGB888 (the mode Olimex validated on this
+// board).  The emulator renders an 800x600 RGB565 picture, landscape (no
+// SWAPXY); lcd_hdmi_lt8912b.c converts it and centres it in the HDMI frame.
+#define BPP 16
+#define FULL_UPDATE
+#define USE_LCD_HDMI_LT8912B
+#define LCD_WIDTH 800
+#define LCD_HEIGHT 600
+
+// LT8912B sits on the same I2C bus as the ES8311 codec.
+#define HDMI_I2C_NUM 0
+#define HDMI_I2C_SDA 7
+#define HDMI_I2C_SCL 8
+
+// microSD: native 4-bit SDMMC on slot 0 (IOMUX pins), IO powered by LDO_VO4,
+// card VDD switched by a P-FET on GPIO45 (low = on).
+#define SD_CLK 43
+#define SD_CMD 44
+#define SD_D0 39
+#define SD_D1 40
+#define SD_D2 41
+#define SD_D3 42
+#define SD_PWR_CTRL_LDO_IO_ID 4
+#define SD_SLOT SDMMC_HOST_SLOT_0
+#define SD_PWR_GPIO 45
+#define SD_PWR_ON_LEVEL 0
+
+// All USB-A ports are behind a high-speed FE1.1s hub.  Keyboards and mice are
+// FS/LS devices, which the IDF hub driver cannot reach through a HS hub (no
+// transaction translator support), so run the host port at full speed.
+// Needs the esp_hal_usb changes from IDF release/v6.0 (see idf-patches/).
+#define USB_HOST_FSLS_ONLY
+
+// The board has no WiFi coprocessor.
+#define NO_WIFI
+
+#define MIXER_BUF_LEN 512
+#define I2S_MCLK 13
+#define I2S_BCLK 12
+#define I2S_WS   10
+#define I2S_DOUT 9
+#define I2S_NUM  0
+
+// ES8311 codec drives the 3.5mm jack directly, there is no power amplifier.
+#define USE_ES8311
+#define ES8311_PA -1
+#define ES8311_I2C_NUM 0
+#define ES8311_I2C_SDA 7
+#define ES8311_I2C_SCL 8
