@@ -64,6 +64,8 @@ struct vga_line_key {
     uint32_t line_bytes;
     uint32_t palette[256];
 };
+#elif defined(VGA_LINE_TRACK)
+#error "VGA_LINE_TRACK needs BPP 16, no scaling or SWAPXY, a little-endian host"
 #endif
 
 #ifdef BUILD_ESP32
@@ -1247,8 +1249,10 @@ static void vga_graphic_refresh(VGAState *s,
                                 int full_update)
 {
 #ifdef VGA_GRAPHIC_FPS_CAP
-    /* Drawing a graphics picture reads and writes the whole of it, which
-       slows the emulated CPU down: do it at most this often. */
+    /* Looking at a graphics picture reads all the video memory on show
+       (and with it the kept copy, or without line tracking the picture
+       is drawn and pushed whole), which slows the emulated CPU down: do
+       it at most this often. */
     static uint32_t next_time;
     uint32_t now = get_uticks();
     if (!full_update && !after_eq(now, next_time))
@@ -1484,8 +1488,11 @@ static void vga_graphic_refresh(VGAState *s,
      * screen already and is passed over.
      * Where a row is drawn more than once (mode 13h draws each twice) only
      * the first line of it is kept and compared; the others follow it.
-     * The lines drawn are told to the redraw callback, which is not
-     * called at all for a picture that has not changed.
+     * Each run of changed lines is told to the redraw callback, which is
+     * not called at all for a picture that has not changed.  In the
+     * 256-colour modes without panning only the pixels between the first
+     * and the last byte that differ are drawn, and the callback gets the
+     * widest such span of the run.
      *
      * As with s->seen above, this holds only while nothing else draws on
      * the screen (full_update, vga_clear_screen) and nothing else that
@@ -1518,6 +1525,13 @@ static void vga_graphic_refresh(VGAState *s,
             s->line_copy_size = 0;
             s->line_rows = 0;
             lines = false;
+            /* say so, once for a size: every picture is drawn whole now */
+            static size_t warned;
+            if (warned != (size_t) line_bytes * h) {
+                warned = (size_t) line_bytes * h;
+                fprintf(stderr, "vga: no memory to track %d lines of %u bytes, "
+                        "pictures are drawn whole\n", h, (unsigned) line_bytes);
+            }
         } else {
             s->line_copy_size = (size_t) line_bytes * h;
             s->line_rows = h;
@@ -1593,7 +1607,13 @@ static void vga_graphic_refresh(VGAState *s,
                 /* the line above again */
                 dup = true;
                 if (!lines_trust || s->line_kind[y] != VGA_LINE_DUP) {
+                    /* it was a line of its own before: draw it whole, and
+                       so the lines below that repeat it, whatever became
+                       of the line they all repeat */
                     changed = true;
+                    prev_changed = true;
+                    prev_px0 = 0;
+                    prev_px1 = w;
                 } else {
                     changed = prev_changed;
                     px0 = prev_px0;
@@ -1614,18 +1634,26 @@ static void vga_graphic_refresh(VGAState *s,
                     changed = false;
                 } else {
                     /* the first and the last byte that differ */
+                    /* The emulated CPU writes video memory while this
+                       runs (it is another task), so the difference memcmp
+                       saw may be gone again: both searches stop at the
+                       ends of the line. */
                     uint32_t b0 = 0, b1 = line_bytes;
-                    while (copy[b0] == now[b0])
+                    while (b0 < line_bytes && copy[b0] == now[b0])
                         b0++;
-                    while (copy[b1 - 1] == now[b1 - 1])
-                        b1--;
-                    memcpy(copy + b0, now + b0, b1 - b0);
-                    if (byte_pixels) {
-                        /* a byte a pixel: the columns are known */
-                        px0 = b0 * xdiv;
-                        px1 = b1 * xdiv;
-                        if (px1 > w)
-                            px1 = w;
+                    if (b0 == line_bytes) {
+                        changed = false;    /* the next look compares again */
+                    } else {
+                        while (b1 > b0 + 1 && copy[b1 - 1] == now[b1 - 1])
+                            b1--;
+                        memcpy(copy + b0, now + b0, b1 - b0);
+                        if (byte_pixels) {
+                            /* a byte a pixel: the columns are known */
+                            px0 = b0 * xdiv;
+                            px1 = b1 * xdiv;
+                            if (px1 > w)
+                                px1 = w;
+                        }
                     }
                 }
                 prev_addr = addr;

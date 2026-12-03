@@ -96,21 +96,28 @@ static void sysmon_task(void *arg)
 #ifdef USE_LCD_HDMI_LT8912B
 		{
 			// totals kept by lcd_hdmi_lt8912b.c
-			extern uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
-			static uint32_t n0, d0, u0, r0;
-			uint32_t ns = hdmi_stat_slices, d = hdmi_stat_drawn, u = hdmi_stat_us, r = hdmi_stat_step_us;
-			fprintf(stderr, "sysmon:   video %u slices pushed, %u converted, %u ms in vga step (%u in lcd_draw)\n",
-				(unsigned) (ns - n0), (unsigned) (d - d0),
-				(unsigned) ((r - r0) / 1000), (unsigned) ((u - u0) / 1000));
-			n0 = ns; d0 = d; u0 = u; r0 = r;
+			extern uint32_t hdmi_stat_slices, hdmi_stat_us, hdmi_stat_step_us;
+			static uint32_t n0, u0, r0;
+			uint32_t ns = hdmi_stat_slices, u = hdmi_stat_us, r = hdmi_stat_step_us;
 #ifdef REDRAW_DIRECT
 			extern uint32_t hdmi_stat_lines, hdmi_stat_sync_us, hdmi_stat_pixels;
 			static uint32_t hl0, hs0, hp0;
 			uint32_t hl = hdmi_stat_lines, hs = hdmi_stat_sync_us, hp = hdmi_stat_pixels;
-			fprintf(stderr, "sysmon:   video direct: %u lines converted in the calls above, %u ms of it cache flush, %u thousand pixels\n",
-				(unsigned) (hl - hl0), (unsigned) ((hs - hs0) / 1000), (unsigned) ((hp - hp0) / 1000));
+			fprintf(stderr, "sysmon:   video %u calls, %u lines, %u thousand pixels converted, %u ms in vga step (%u in the HDMI driver, %u of it cache flush)\n",
+				(unsigned) (ns - n0), (unsigned) (hl - hl0), (unsigned) ((hp - hp0) / 1000),
+				(unsigned) ((r - r0) / 1000), (unsigned) ((u - u0) / 1000),
+				(unsigned) ((hs - hs0) / 1000));
 			hl0 = hl; hs0 = hs; hp0 = hp;
+#else
+			extern uint32_t hdmi_stat_drawn;
+			static uint32_t d0;
+			uint32_t d = hdmi_stat_drawn;
+			fprintf(stderr, "sysmon:   video %u slices pushed, %u converted, %u ms in vga step (%u in lcd_draw)\n",
+				(unsigned) (ns - n0), (unsigned) (d - d0),
+				(unsigned) ((r - r0) / 1000), (unsigned) ((u - u0) / 1000));
+			d0 = d;
 #endif
+			n0 = ns; u0 = u; r0 = r;
 		}
 #ifdef VGA_LINE_TRACK
 		{

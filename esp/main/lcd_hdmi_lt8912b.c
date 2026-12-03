@@ -7,8 +7,9 @@
  * (https://github.com/OLIMEX/ESP32-P4-PC, SOFTWARE/ESP-IDF/p4_board_demo).
  *
  * HDMI runs at 1280x720@60Hz with an RGB888 frame buffer.  The VGA renderer
- * draws RGB565 into its own LCD_WIDTH x LCD_HEIGHT buffer; lcd_draw()
- * converts it and puts it in the middle of the HDMI picture.
+ * draws RGB565 into its own LCD_WIDTH x LCD_HEIGHT buffer; lcd_draw_lines()
+ * (lcd_draw() without REDRAW_DIRECT) converts it and puts it in the middle
+ * of the HDMI picture.
  *
  * Things found on the board (IDF 6.0.3):
  *  - The frame buffer has to be RGB888.  Letting the DSI bridge convert
@@ -75,8 +76,9 @@ static uint8_t *hdmi_fb;
 /* What each slice held when it was last converted (see slice_hash()). */
 static uint64_t slice_seen[FB_SLICES];
 static bool slice_seen_valid[FB_SLICES];
-/* Totals for sysmon.c: slices redraw() pushed, slices converted, time in
- * lcd_draw() and in pc_vga_step() (render, copy and lcd_draw()). */
+/* Totals for sysmon.c: calls from redraw() (slices, or lcd_draw_lines()
+ * calls with REDRAW_DIRECT), slices converted (lcd_draw() only), time in the
+ * draw function and in pc_vga_step() (render and draw). */
 uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
 
 void pc_vga_step(void *o);
@@ -96,6 +98,7 @@ static uint64_t slice_hash(const void *p, int bytes)
 }
 
 /*
+ * Used only without REDRAW_DIRECT.
  * redraw() in esp_main.c calls this once per slice with a copy of
  * SLICE_PIXELS consecutive RGB565 pixels of the emulator frame buffer and
  * y_start = LCD_WIDTH / NN * i.  Convert them to RGB888 in the HDMI frame
@@ -175,7 +178,8 @@ static inline uint32_t rgb565_to_888(uint32_t c)
 
 /*
  * redraw() calls this instead of lcd_draw() when REDRAW_DIRECT is defined:
- * convert columns x .. x + w - 1 of lines y .. y + h - 1 of the emulator's picture (fb, RGB565,
+ * convert columns x .. x + w - 1 (widened to whole groups of four pixels) of
+ * lines y .. y + h - 1 of the emulator's picture (fb, RGB565,
  * LCD_WIDTH x LCD_HEIGHT) and flush them.  The caller only names lines
  * that were drawn on, so nothing is compared here.
  */
@@ -238,10 +242,20 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 #endif
 	}
 	int64_t t1 = esp_timer_get_time();
-	esp_cache_msync(hdmi_fb + (y + HDMI_Y_OFF) * HDMI_H_RES * HDMI_BPP,
+	esp_err_t err = esp_cache_msync(
+			hdmi_fb + (y + HDMI_Y_OFF) * HDMI_H_RES * HDMI_BPP,
 			h * HDMI_H_RES * HDMI_BPP,
 			ESP_CACHE_MSYNC_FLAG_DIR_C2M |
 			ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+	if (err != ESP_OK) {
+		/* the picture on the monitor is then stale: say so once */
+		static bool warned;
+		if (!warned) {
+			warned = true;
+			ESP_LOGE(TAG, "frame buffer flush failed: %s (y %d, h %d)",
+				 esp_err_to_name(err), y, h);
+		}
+	}
 	int64_t t2 = esp_timer_get_time();
 	hdmi_stat_sync_us += t2 - t1;
 	hdmi_stat_us += t2 - t0;
@@ -382,7 +396,7 @@ void vga_task(void *arg)
 	hdmi_fb = fb;
 	globals.panel = panel;
 	/* globals.panel_fb stays NULL: the emulator renders RGB565 into its
-	 * own buffer and lcd_draw() converts. */
+	 * own buffer and lcd_draw_lines() (or lcd_draw()) converts. */
 
 	/* Signal i386_task that the panel is ready */
 	xEventGroupSetBits(global_event_group, BIT1);
