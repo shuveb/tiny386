@@ -2,3 +2,7 @@
 *.o
 .depends
 fmopl.inc
+# host test builds (USE_FAST marker, headless binary, macOS debug symbols)
+.fast-*
+tiny386_headless
+*.dSYM/
