@@ -1591,6 +1591,9 @@ static void vga_graphic_refresh(VGAState *s,
             x0 = w;
         }
 
+        /* where this line's bytes are read from: video memory, or with
+           VGA_LINES the kept copy of them */
+        const uint8_t *lsrc = vram + addr;
 #ifdef VGA_LINES
         if (lines) {
             uint16_t *d = (uint16_t *) (fb_dev->fb_data +
@@ -1656,6 +1659,12 @@ static void vga_graphic_refresh(VGAState *s,
                         }
                     }
                 }
+                /* The line is drawn from the copy, not from video memory:
+                   the emulated CPU may have written there since the copy
+                   was made, and if it then put the old bytes back before
+                   the next look, the screen would keep what the copy
+                   never held (a bullet left behind, half a sprite). */
+                lsrc = copy;
                 prev_addr = addr;
                 prev_pan = pan;
                 prev_changed = changed;
@@ -1681,7 +1690,7 @@ static void vga_graphic_refresh(VGAState *s,
                 } else if (!x0 && byte_pixels) {
                     /* 256 colours: a byte a pixel, twice as wide at
                        half the dot clock */
-                    const uint8_t *src = vram + addr;
+                    const uint8_t *src = lsrc;
                     if (xdiv == 2) {
                         int x = px0 / 2;
                         for (; x < px1 / 2; x++) {
@@ -1711,8 +1720,8 @@ static void vga_graphic_refresh(VGAState *s,
 
 #ifdef VGA_PLANAR_FAST
         /* a line in video memory (x0 0), whose words are aligned */
-        if (fast && x0 == 0 && !(addr & 3)) {
-            const uint32_t *src = (const uint32_t *) (vram + addr);
+        if (fast && x0 == 0 && !(addr & 3) && !((uintptr_t) lsrc & 3)) {
+            const uint32_t *src = (const uint32_t *) lsrc;
             uint32_t *seen = s->seen + (size_t) y * s->seen_cols;
             uint16_t *d = (uint16_t *) (fb_dev->fb_data +
                                         (BPP / 8) * (y * fb_dev->width) + i0);
@@ -1775,25 +1784,25 @@ static void vga_graphic_refresh(VGAState *s,
                         /* a colour for every four pixels, from the first
                            pixel of a panned line too */
                         if (!(x1 & 3) || x == x0) {
-                            int k = vram[addr + 4 * (x1 >> 3)];
+                            int k = lsrc[4 * (x1 >> 3)];
                             if (!(x1 & 4))
                                 k >>= 4;
                             color_comp = ntsc_color_lut[k & 0xf];
                         }
                         color = color_comp;
                     } else {
-                        int k = ((vram[addr + 4 * (x1 >> 3)] >> (7 - (x1 & 7))) & 1);
+                        int k = ((lsrc[4 * (x1 >> 3)] >> (7 - (x1 & 7))) & 1);
                         color = palette[k];
                     }
                 } else {
-                    int k = ((vram[addr + 4 * (x1 >> 3)] >> (7 - (x1 & 7))) & 1) << 0;
-                    k |= ((vram[addr + 4 * (x1 >> 3) + 1] >> (7 - (x1 & 7))) & 1) << 1;
-                    k |= ((vram[addr + 4 * (x1 >> 3) + 2] >> (7 - (x1 & 7))) & 1) << 2;
-                    k |= ((vram[addr + 4 * (x1 >> 3) + 3] >> (7 - (x1 & 7))) & 1) << 3;
+                    int k = ((lsrc[4 * (x1 >> 3)] >> (7 - (x1 & 7))) & 1) << 0;
+                    k |= ((lsrc[4 * (x1 >> 3) + 1] >> (7 - (x1 & 7))) & 1) << 1;
+                    k |= ((lsrc[4 * (x1 >> 3) + 2] >> (7 - (x1 & 7))) & 1) << 2;
+                    k |= ((lsrc[4 * (x1 >> 3) + 3] >> (7 - (x1 & 7))) & 1) << 3;
                     color = palette[k];
                 }
             } else if (shift_control == 1) {
-                int k = ((vram[addr + 4 * (x1 >> 3) + ((x1 & 4) >> 2)] >>
+                int k = ((lsrc[4 * (x1 >> 3) + ((x1 & 4) >> 2)] >>
                           (6 - 2 * (x1 & 3))) & 3);
                 color = palette[k];
             } else
@@ -1801,12 +1810,12 @@ static void vga_graphic_refresh(VGAState *s,
             {
                 switch (bpp) {
                 case 8: {
-                    int k = vram[addr + x1];
+                    int k = lsrc[x1];
                     color = palette[k];
                     break;
                 }
                 case 15: {
-                    int k = vram[addr + 2 * x1] | (vram[addr + 2 * x1 + 1] << 8);
+                    int k = lsrc[2 * x1] | (lsrc[2 * x1 + 1] << 8);
                     int b = (k & ((1 << 5) - 1)) << 3;
                     int g = ((k >> 5) & ((1 << 5) - 1)) << 3;
                     int r = ((k >> 10) & ((1 << 5) - 1)) << 3;
@@ -1814,7 +1823,7 @@ static void vga_graphic_refresh(VGAState *s,
                     break;
                 }
                 case 16: {
-                    int k = vram[addr + 2 * x1] | (vram[addr + 2 * x1 + 1] << 8);
+                    int k = lsrc[2 * x1] | (lsrc[2 * x1 + 1] << 8);
                     int b = (k & ((1 << 5) - 1)) << 3;
                     int g = ((k >> 5) & ((1 << 6) - 1)) << 2;
                     int r = ((k >> 11) & ((1 << 5) - 1)) << 3;
@@ -1822,16 +1831,16 @@ static void vga_graphic_refresh(VGAState *s,
                     break;
                 }
                 case 24: {
-                    color = vram[addr + 3 * x1] |
-                        (vram[addr + 3 * x1 + 1] << 8) |
-                        (vram[addr + 3 * x1 + 2] << 16);
+                    color = lsrc[3 * x1] |
+                        (lsrc[3 * x1 + 1] << 8) |
+                        (lsrc[3 * x1 + 2] << 16);
                     break;
                 }
                 case 32: {
-                    color = vram[addr + 4 * x1] |
-                        (vram[addr + 4 * x1 + 1] << 8) |
-                        (vram[addr + 4 * x1 + 2] << 16) |
-                        (vram[addr + 4 * x1 + 3] << 24);
+                    color = lsrc[4 * x1] |
+                        (lsrc[4 * x1 + 1] << 8) |
+                        (lsrc[4 * x1 + 2] << 16) |
+                        (lsrc[4 * x1 + 3] << 24);
                     break;
                 }
                 default:
@@ -1848,28 +1857,28 @@ static void vga_graphic_refresh(VGAState *s,
             {
                 switch (bpp) {
                 case 8: {
-                    color = palette[vram[addr + x1]];
+                    color = palette[lsrc[x1]];
                     break;
                 }
                 case 15: {
-                    int k = vram[addr + 2 * x1] | (vram[addr + 2 * x1 + 1] << 8);
+                    int k = lsrc[2 * x1] | (lsrc[2 * x1 + 1] << 8);
                     color = (k & 0x1f) | ((k & ~0x1f) << 1);
                     break;
                 }
                 case 16: {
-                    color = vram[addr + 2 * x1] | (vram[addr + 2 * x1 + 1] << 8);
+                    color = lsrc[2 * x1] | (lsrc[2 * x1 + 1] << 8);
                     break;
                 }
                 case 24: {
-                    color = ((vram[addr + 3 * x1] >> 3)) |
-                        ((vram[addr + 3 * x1 + 1] >> 2) << 5) |
-                        ((vram[addr + 3 * x1 + 2] >> 3) << 11);
+                    color = ((lsrc[3 * x1] >> 3)) |
+                        ((lsrc[3 * x1 + 1] >> 2) << 5) |
+                        ((lsrc[3 * x1 + 2] >> 3) << 11);
                     break;
                 }
                 case 32: {
-                    color = ((vram[addr + 4 * x1] >> 3)) |
-                        ((vram[addr + 4 * x1 + 1] >> 2) << 5) |
-                        ((vram[addr + 4 * x1 + 2] >> 3) << 11);
+                    color = ((lsrc[4 * x1] >> 3)) |
+                        ((lsrc[4 * x1 + 1] >> 2) << 5) |
+                        ((lsrc[4 * x1 + 2] >> 3) << 11);
                     break;
                 }
                 default:
@@ -2134,6 +2143,24 @@ uint32_t vga_ioport_read(VGAState *s, uint32_t addr)
             /* just toggle to fool polling */
 //            s->st01 ^= ST01_V_RETRACE | ST01_DISP_ENABLE;
             val = s->st01;
+#ifdef VGA_RETRACE_HZ
+            {
+                /* The retrace bits follow the clock, not vga_step(): that
+                   is called once for every few lines drawn and otherwise
+                   only once in each turn of the display task, so with
+                   little to draw a retrace came about 25 times a second
+                   and a program that waits for it ran in slow motion.
+                   Blanking in the last tenth of each period, the vertical
+                   retrace in the second half of that. */
+                uint32_t period = 1000000 / VGA_RETRACE_HZ;
+                uint32_t t = get_uticks() % period;
+                val &= ~(ST01_V_RETRACE | ST01_DISP_ENABLE);
+                if (t >= period - period / 10)
+                    val |= ST01_DISP_ENABLE;
+                if (t >= period - period / 20)
+                    val |= ST01_V_RETRACE;
+            }
+#endif
             s->ar_flip_flop = 0;
             break;
         default:

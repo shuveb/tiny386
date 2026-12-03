@@ -36,9 +36,9 @@
 // only matter when it is not defined.
 #define REDRAW_DIRECT
 // Graphics modes: draw and push only the lines whose video memory changed
-// (vga.c).  Off: every look draws and converts the whole picture, while
-// stale pixels seen in games (Dangerous Dave) are looked into.
-//#define VGA_LINE_TRACK
+// (vga.c).  Without it every look draws and converts the whole picture,
+// which costs Doom 23% (PERFORMANCE.md).
+#define VGA_LINE_TRACK
 // Print "vga: mode N" on the console when the screen goes blank (0), to text
 // (1) or to graphics (2); dos/doombench.sh waits for it (bench.sh's UNTIL).
 #define VGA_LOG_MODE
@@ -46,6 +46,10 @@
 // Each look compares all the video memory on show with the kept copy, both
 // in PSRAM, which slows the emulated CPU down.
 #define VGA_GRAPHIC_FPS_CAP 10
+// The vertical retrace a program sees at port 3DAh comes this many times a
+// second, by the clock (vga.c).  Without this it follows the display task's
+// drawing, and with little to draw (VGA_LINE_TRACK) it is far too slow.
+#define VGA_RETRACE_HZ 70
 #define USE_LCD_HDMI_LT8912B
 #define LCD_WIDTH 800
 #define LCD_HEIGHT 600
