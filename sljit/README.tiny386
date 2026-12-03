@@ -1,0 +1,4 @@
+SLJIT (stack-less JIT compiler), https://github.com/zherczeg/sljit
+
+Copy of sljit_src/ at commit 23d64b71b8f5fa51d774a01459770f7e1b68d371 (2026-11-07),
+unmodified. Used by fast/fast_jit.h (USE_FAST=jit). Licence: LICENSE (2-clause BSD).

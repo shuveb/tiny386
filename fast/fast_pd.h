@@ -10,8 +10,8 @@
  *
  * A block keeps a copy of its code and compares it before it runs if something may have written it:
  * a uop's store to a 128-byte line with blocks' code marks the blocks it overlaps (they decode the written
- * instructions again: self-modifying code), and anything else (fast_ops.h handlers, tiny386, devices)
- * advances pd_ep, which has all blocks compared once.
+ * instructions again: self-modifying code), and anything else advances pd_ep, which has all blocks compared
+ * once: a fast_ops.h handler's store to such a line or page (FAST_WROTE), tiny386, devices.
  */
 
 #ifndef FAST_PD_SIZE
@@ -32,6 +32,10 @@ struct pd_uop {
 	struct pd_block *link;
 	u16 ip;                    /* offset of the instruction in the block's code (end: the code's length) */
 	u8 r, rm, scl, sg, ams, pad;
+#ifdef PD_STATS
+	u16 si;                    /* handler index, and what becomes of the flags it sets (fast_pd_stats.h) */
+	u8 fl;
+#endif
 };
 
 struct pd_block {
@@ -47,6 +51,18 @@ struct pd_block {
 	u32 ep;                    /* pd_ep when the code was last found unchanged */
 	u16 dlo, dhi;              /* code bytes [dlo, dhi) stored to by uops since, when pd_ep was dep */
 	u32 dep;
+#ifdef PD_STATS
+	u32 runs;
+#endif
+#ifdef FAST_JIT
+	void *native;              /* native code for its first uops (fast_jit.h) */
+	u32 jruns;                 /* runs so far; compiled at JIT_HOT */
+	u32 jeip;                  /* the eip its native code is made for */
+	u32 jok;                   /* jit_id when native code may go on into it unchecked */
+	u16 jsize;                 /* its native code, in 128 bytes */
+	u8 jn;                     /* the uops it has native code for */
+	u8 jsegs;                  /* the segments its native code uses, JIT_SP16 or JIT_SP32 for the stack it is made for */
+#endif
 	struct pd_uop u[];
 };
 #define PD_CODE(bk) ((const u8 *) ((bk)->u + (bk)->n))
@@ -70,7 +86,7 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 #define PD_J16(X, p) X(p##0) X(p##1) X(p##2) X(p##3) X(p##4) X(p##5) X(p##6) X(p##7) \
 	X(p##8) X(p##9) X(p##a) X(p##b) X(p##c) X(p##d) X(p##e) X(p##f)
 #ifdef PD_X87_ENABLED
-#define PD_X87(X) X(x87_reg) X(x87_mem)
+#define PD_X87(X) X(x87_reg) X(x87_mem) X(x87_memx)
 #else
 #define PD_X87(X)
 #endif
@@ -100,18 +116,44 @@ static struct pd_block *pd_cur;    /* the block running (a global: no register f
 	X(cbw) X(cwde) X(cwd) X(cdq) \
 	PD_J16(X, j16_) PD_J16(X, j32_) X(jmp16) X(jmp32) X(call16) X(call32) \
 	X(ret16) X(ret32) X(reti16) X(reti32) \
-	X(jmpi_rw) X(jmpi_rd) X(jmpi_mw) X(jmpi_md) X(calli_rw) X(calli_rd) X(calli_mw) X(calli_md) PD_X87(X)
+	X(jmpi_rw) X(jmpi_rd) X(jmpi_mw) X(jmpi_md) X(calli_rw) X(calli_rd) X(calli_mw) X(calli_md) X(fwait) PD_X87(X)
 #define PD_ENUM(n) PD_##n,
 enum { PD_LIST(PD_ENUM) PD_N };
 #undef PD_ENUM
 
+#ifdef PD_STATS
+#include "fast_pd_stats.h"
+#else
+#define PDS_UOP() ((void) 0)
+#define PDS_MEM(p) ((void) 0)
+#define PDS_SET(u, hi) ((void) 0)
+#define PDS_ANALYZE(bk) ((void) 0)
+#endif
+
+#define PD_MOST (sizeof(struct pd_block) + PD_MAX * sizeof(struct pd_uop) + PD_MAX * 15 + 16)
+/* pd_redo's (not a static object: internal RAM is short on ESP32) */
+static union pd_redo_room { struct pd_block b; u8 room[PD_MOST]; } *pd_room;
+
+#ifdef FAST_JIT
+#include "fast_jit.h"
+#define JIT_DROP(bk) jit_drop(bk)
+#define JIT_FULL jit_full
+#else
+#define JIT_DROP(bk) ((void) 0)
+#define JIT_FULL 0
+#endif
+
 static void pd_flush(void)
 {
+#ifdef FAST_JIT
+	jit_drop_all();
+#endif
 	memset(pd_hash, 0, sizeof(*pd_hash) * PD_HASH);
 	memset(pd_codeln, 0, (pd_ram >> 12) * sizeof(*pd_codeln));
 	memset(pd_lnblk, 0, (pd_ram >> 7) * sizeof(*pd_lnblk));
 	pd_free = pd_arena;
 	pd_gen++;
+	PDS(flush);
 }
 
 void *bigmalloc(size_t size);   /* pc.h */
@@ -137,7 +179,12 @@ static bool pd_init(CPUI386 *cpu)
 		pd_codeln = pd_alloc((cap >> 12) * sizeof(*pd_codeln));
 		pd_lnblk = pd_alloc((cap >> 7) * sizeof(*pd_lnblk));
 		pd_arena = pd_alloc(FAST_PD_SIZE);
-		if (!pd_hash || !pd_codeln || !pd_lnblk || !pd_arena) {
+		pd_room = pd_alloc(sizeof(*pd_room));
+#ifdef FAST_JIT
+		jit_x = pd_alloc(sizeof(*jit_x));
+		if (!jit_x) pd_arena = NULL;
+#endif
+		if (!pd_hash || !pd_codeln || !pd_lnblk || !pd_arena || !pd_room) {
 			failed = true;
 			pd_arena = NULL;
 			return false;
@@ -158,7 +205,7 @@ static bool pd_init(CPUI386 *cpu)
 static inline unsigned pd_hash_of(const u8 *host) { return ((uintptr_t) host ^ ((uintptr_t) host >> 13)) & (PD_HASH - 1); }
 
 /* is the block's code unchanged? */
-static inline bool pd_same(const struct pd_block *bk)
+static inline bool pd_same1(const struct pd_block *bk)
 {
 	const u8 *h = bk->host, *c = PD_CODE(bk);
 	int n = bk->nbytes, k;
@@ -170,6 +217,14 @@ static inline bool pd_same(const struct pd_block *bk)
 	for (k = 0; k < n - 4; k += 4)
 		if (*(u32a *) (h + k) != *(u32a *) (c + k)) return false;
 	return *(u32a *) (h + n - 4) == *(u32a *) (c + n - 4);
+}
+
+static inline bool pd_same(const struct pd_block *bk)
+{
+	const bool r = pd_same1(bk);
+	PDS(same);
+	if (!r) PDS(same_fail);
+	return r;
 }
 
 /* ---- decoder */
@@ -284,7 +339,14 @@ static const u8 *pd_one(CPUI386 *cpu, const u8 *p, bool code16, struct pd_uop *u
 			*hi = PD_x87_mem;
 			return p;
 		}
-		return NULL;
+		/* the other memory forms, by fpu.c (i: bit 8 = 16-bit operands). A store goes around the uops'
+		 * tracking of written code: the block ends and all blocks are compared (rm). */
+		EA();
+		u->i = (op - 0xd8) | (o16 << 8);
+		u->rm = (op & 1) && u->r != 0 && u->r != 4 && u->r != 5;
+		*stop = u->rm;
+		*hi = PD_x87_memx;
+		return p;
 #endif
 	case 0x0f:
 		op = *p++;
@@ -328,6 +390,7 @@ static const u8 *pd_one(CPUI386 *cpu, const u8 *p, bool code16, struct pd_uop *u
 			return p;
 		}
 		return NULL;
+	case 0x9b: *hi = PD_fwait; return p;
 	case 0x40 ... 0x47: u->rm = op & 7; *hi = PD_inc_rb + sv; return p;
 	case 0x48 ... 0x4f: u->rm = op & 7; *hi = PD_dec_rb + sv; return p;
 	case 0x50 ... 0x57: u->r = op & 7; *hi = o16 ? PD_push_rw : PD_push_rd; return p;
@@ -662,6 +725,7 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 		n++;
 		if (!q) {   // unknown: pd_classic runs it in fast_ops.h
 			u->h = pd_h[PD_classic];
+			PDS_SET(u, PD_classic);
 			u->link = NULL;
 			// r = 1: STI, MOV SS, POP SS (they delay interrupts: leave blocks)
 			const u8 *q2 = p;
@@ -675,6 +739,7 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 			continue;
 		}
 		u->h = pd_h[hi];
+		PDS_SET(u, hi);
 		p = q;
 	}
 	bk->host = host;
@@ -685,11 +750,13 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	} else {
 		struct pd_uop *e = &bk->u[n++];
 		e->h = pd_h[PD_end];
+		PDS_SET(e, PD_end);
 		e->link = NULL;
 		e->ip = p - host;
 		bk->n = n;
 		bk->nbytes = p - host;
 		memcpy((u8 *) PD_CODE(bk), host, bk->nbytes);
+		PDS_ANALYZE(bk);
 	}
 
 	const uintptr_t al = __alignof__(struct pd_block) - 1;
@@ -705,13 +772,20 @@ static void pd_lines(CPUI386 *cpu, const struct pd_block *bk)
 			if (a < pd_ram) pd_codeln[a >> 12] |= 1u << ((a >> 7) & 31);
 }
 
-#define PD_MOST (sizeof(struct pd_block) + PD_MAX * sizeof(struct pd_uop) + PD_MAX * 15 + 16)
-
 /* a new block for the code at host */
 static struct pd_block *pd_build(CPUI386 *cpu, const u8 *host, const u8 *lim, bool code16)
 {
-	if (pd_free + PD_MOST > pd_arena + FAST_PD_SIZE) pd_flush();
+	if (pd_free + PD_MOST > pd_arena + FAST_PD_SIZE || JIT_FULL) pd_flush();
 	struct pd_block *bk = (struct pd_block *) pd_free;
+	PDS(build);
+#ifdef PD_STATS
+	bk->runs = 0;
+#endif
+#ifdef FAST_JIT
+	bk->native = NULL;
+	bk->jruns = 0;
+	bk->jok = 0;
+#endif
 	const size_t size = pd_decode(cpu, bk, host, lim, code16);
 	bk->cap = size - sizeof(struct pd_block);
 	pd_free += size;
@@ -730,15 +804,22 @@ static struct pd_block *pd_build(CPUI386 *cpu, const u8 *host, const u8 *lim, bo
 /* decode bk again in place, if the new code fits */
 static bool pd_redo(CPUI386 *cpu, struct pd_block *bk, const u8 *lim)
 {
-	static union { struct pd_block b; u8 room[PD_MOST]; } t;
-	const size_t size = pd_decode(cpu, &t.b, bk->host, lim, bk->code16);
+	union pd_redo_room *const tp = pd_room;
+	const size_t size = pd_decode(cpu, &tp->b, bk->host, lim, bk->code16);
 	if (size - sizeof(struct pd_block) > bk->cap) return false;
+	PDS(redo);
+	JIT_DROP(bk);
 	struct pd_block *next = bk->hnext, *ln = bk->lnext;
 	const u16 cap = bk->cap;
-	memcpy(bk, &t.b, size);
+	memcpy(bk, &tp->b, size);
 	bk->hnext = next;
 	bk->lnext = ln;
 	bk->cap = cap;
+#ifdef FAST_JIT   /* (dropped above; pd_decode doesn't set them) */
+	bk->native = NULL;
+	bk->jruns = 0;
+	bk->jok = 0;
+#endif
 	pd_lines(cpu, bk);
 	return true;
 }
@@ -748,6 +829,7 @@ static bool pd_redo(CPUI386 *cpu, struct pd_block *bk, const u8 *lim)
 static struct pd_block *pd_get(CPUI386 *cpu, const u8 *host, const u8 *lim, bool code16)
 {
 	struct pd_block *old = NULL;
+	PDS(get);
 	for (struct pd_block *bk = pd_hash[pd_hash_of(host)]; bk; bk = bk->hnext)
 		if (bk->host == host && bk->code16 == code16 && (uintptr_t) (host + bk->span) < (uintptr_t) lim) {
 			if (pd_same(bk)) return bk;
@@ -764,6 +846,7 @@ static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct
 			      const u8 *phys)
 {
 	const uword l1 = (a + n - 1) >> 7;
+	PDS(wrote);
 	for (uword l = a > PD_MAXB ? (a - PD_MAXB) >> 7 : 0; l <= l1 && l < pd_ram >> 7; l++)
 		for (struct pd_block *bk = pd_lnblk[l]; bk; bk = bk->lnext) {
 			const uword b = bk->host - phys;
@@ -784,6 +867,9 @@ static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct
 				}
 			}
 			bk->ep = pd_ep - 1;
+#ifdef FAST_JIT
+			bk->jok = 0;
+#endif
 		}
 }
 
@@ -791,6 +877,7 @@ static noinline void pd_wrote(uword a, int n, struct pd_block *cur, const struct
  * False if they no longer fit (other length, now a jump): compare the block in full. */
 static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 {
+	JIT_DROP(bk);
 	for (int k = 0; k < bk->n - 1; k++) {
 		struct pd_uop *u = &bk->u[k];
 		const uword s = u->ip, e = bk->u[k + 1].ip;
@@ -802,11 +889,14 @@ static bool pd_patch(CPUI386 *cpu, struct pd_block *bk)
 		const u8 *q = pd_one(cpu, bk->host + s, bk->code16, &t, &hi, &stop);
 		if (!q || (uword) (q - bk->host) != e || (stop && k < bk->n - 2)) return false;
 		t.h = pd_h[hi];
+		PDS_SET(&t, hi);
 		t.ip = s;
 		*u = t;
 	}
 	memcpy((u8 *) PD_CODE(bk) + bk->dlo, bk->host + bk->dlo, bk->dhi - bk->dlo);
 	bk->dhi = 0;
+	PDS(patch);
+	PDS_ANALYZE(bk);
 	return true;
 }
 

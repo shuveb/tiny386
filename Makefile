@@ -102,14 +102,17 @@ CFLAGS += ${CFLAGS_${ENABLE_CISO}}
 LIBS += ${LIBS_${ENABLE_CISO}}
 SRCS += ${SRCS_${ENABLE_CISO}}
 
-#USE_FAST = n/y/pd: a fast path in front of i386.c's interpreter (fast/; with USE_AMD64 = n), pd: with pre-decoding
+#USE_FAST = n/y/pd/jit: a fast path in front of i386.c's interpreter (fast/; with USE_AMD64 = n), pd: with pre-decoding,
+#jit: with pre-decoding and native code for it (sljit/; arm64 and riscv hosts)
 USE_FAST = n
 CFLAGS_FAST_y = -DUSE_FAST
 CFLAGS_FAST_pd = -DUSE_FAST -DFAST_PD
+CFLAGS_FAST_jit = -DUSE_FAST -DFAST_PD -DFAST_JIT -DSLJIT_HAVE_CONFIG_PRE=1
 CFLAGS += ${CFLAGS_FAST_${USE_FAST}}
 SRCS_I386_n = i386.c
 SRCS_I386_y = fast/fast.c
 SRCS_I386_pd = fast/fast.c
+SRCS_I386_jit = fast/fast.c sljit/sljitLir.c
 
 #USE_AMD64 = n/y/full
 USE_AMD64 = n

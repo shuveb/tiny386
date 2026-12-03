@@ -393,6 +393,20 @@ FL(op_xchg_ax): { int r = pc[-1] & 7;
 	else { u32 t = lreg32(r); sreg32(r, lreg32(0)); sreg32(0, t); }
 	NEXT; }
 FL(op_cbw): { CBW_CWDE() NEXT; }
+FL(op_fwait): { if (unlikely((cpu->cr0 & 0xa) == 0xa)) goto slow;   // #NM: tiny386
+	NEXT; }
+#ifdef FAST_X87
+FL(op_x87): { u8 m = *pc++; int op = pc[-2] - 0xd8, g = (m >> 3) & 7;   // x87, by fpu.c as tiny386 calls it
+	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto slow;
+	if (m >= 0xc0) {
+		if (unlikely(!fpu_exec1(cpu->fpu, cpu, op, g, m & 7))) goto x87_fault;
+	} else {
+		EA_OFF(off, m)
+		if (unlikely(!fpu_exec2(cpu->fpu, cpu, opsz16, op, g, seg, off))) goto x87_fault;
+		FAST_WROTE_ANY();
+	}
+	NEXT; }
+#endif
 FL(op_cwd): { CWD_CDQ() NEXT; }
 FL(op_xlat): {
 	seg = SEG_OVERRIDE < 0 ? SEG_DS : SEG_OVERRIDE;
@@ -835,6 +849,7 @@ FL(movs_io):   // either side may be MMIO; both checked before any read (reads h
 			u32 v = ks == 1 ? (n == 1 ? fm8(s) : n == 2 ? fm16(s) : fm32(s)) : fast_io_read(cpu, ps, n);
 			if (kd == 2) fast_io_write(cpu, pd, n, v);
 			else if (n == 1) fs8(d, v); else if (n == 2) fs16(d, v); else fs32(d, v);
+			if (kd == 1) FAST_WROTE(d, n);
 			SET_SI(SI_ + dir);
 			SET_DI(DI_ + dir);
 			NEXT;
@@ -852,6 +867,7 @@ FL(movs_io):   // either side may be MMIO; both checked before any read (reads h
 		u8 *s, *d;
 		FPTR(s, ss, si, n, 0);
 		FPTR(d, SEG_ES, di, n, 1);
+		FAST_WROTE_PAGE(d);
 		if (dir > 0 && (d + cnt * n <= s || d >= s + cnt * n)) {
 			FMEMCPY(d, s, cnt * n);
 		} else {
@@ -892,6 +908,7 @@ FL(stos_io): {
 		if (adsz16 && (dir > 0 ? di + cnt * n > 0x10000 : di < (cnt - 1) * n))
 			goto slow;
 		u8 *d; FPTR_IO(d, SEG_ES, di, n, 1, FL(stos_rep_io));
+		FAST_WROTE_PAGE(d);
 		if (n == 1 && dir > 0) FMEMSET(d, v, cnt);
 		else for (uword i = 0; i < cnt; i++, d += dir) {
 			if (n == 1) fs8(d, v); else if (n == 2) fs16(d, v); else fs32(d, v);
@@ -981,6 +998,7 @@ FL(op_out_ib): FL(op_out_dx): {
 	if (!(b & 1)) cpu->cb.io_write8(cpu->cb.io, port, fr8(0));
 	else if (opsz16) cpu->cb.io_write16(cpu->cb.io, port, lreg16(0));
 	else cpu->cb.io_write32(cpu->cb.io, port, lreg32(0));
+	FAST_WROTE_ANY();   // the device may store (DMA)
 	NEXT; }
 
 	// two-byte opcodes

@@ -1767,8 +1767,14 @@ GEN___GE_helper(32)
 	cpu->cc.mask = CF | PF | AF | ZF | SF | OF; \
 	sa(a, cpu->cc.dst);
 
+#ifdef JIT_VERIFY
+static bool jv_nofuse;   /* fast/fast_jit.h: one instruction at a time */
+#endif
 noinline void IRAM_ATTR try_jcc8(CPUI386 *cpu)
 {
+#ifdef JIT_VERIFY
+	if (jv_nofuse) return;
+#endif
 	if (likely(cpu->ifetch.paddr)) {
 		u8 op = pload8(cpu, cpu->ifetch.paddr);
 		// catches ~60%

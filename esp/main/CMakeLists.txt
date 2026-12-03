@@ -1,5 +1,5 @@
-# USE_FAST = n/y/pd: fast path in front of the interpreter (../../fast/),
-# pd: with pre-decoding.  Same meaning as in the top-level Makefile.
+# USE_FAST = n/y/pd/jit: fast path in front of the interpreter (../../fast/),
+# pd: with pre-decoding; jit: pd plus native code for hot blocks.  Same meaning as in the top-level Makefile.
 if(NOT DEFINED USE_FAST)
     if(BOARD STREQUAL "olimexp4pc")
         set(USE_FAST "y")
@@ -9,6 +9,11 @@ if(NOT DEFINED USE_FAST)
 endif()
 if(USE_FAST STREQUAL "n")
     set(CPU_SRC "../../i386.c")
+elseif(USE_FAST STREQUAL "jit")
+    # pre-decoding plus native code for hot blocks (SLJIT, ../../sljit/)
+    set(CPU_SRC "../../fast/fast.c")
+    set(JIT_SRC "../../sljit/sljitLir.c" "jit_mem.c")
+    add_definitions(-DUSE_FAST -DFAST_PD -DFAST_JIT -DJIT_MON -DSLJIT_HAVE_CONFIG_PRE=1)
 elseif(USE_FAST STREQUAL "pd")
     set(CPU_SRC "../../fast/fast.c")
     # global, as in the Makefile: fpu.c needs them too
@@ -23,6 +28,7 @@ idf_component_register(SRCS "esp_main.c"
 "../../fmopl.c"
 "../../fpu.c"
 "${CPU_SRC}"
+${JIT_SRC}
 "../../i8042.c"
 "../../i8254.c"
 "../../i8259.c"
@@ -73,6 +79,9 @@ set_source_files_properties("../../adlib.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../fmopl.c" PROPERTIES COMPILE_FLAGS "-Wno-all -fsingle-precision-constant")
 set_source_files_properties("../../fpu.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("${CPU_SRC}" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
+if(USE_FAST STREQUAL "jit")
+    set_source_files_properties("../../sljit/sljitLir.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O2")
+endif()
 set_source_files_properties("../../i8042.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../vga.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("../../pc.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")

@@ -30,7 +30,7 @@ static const void *const FL(ops)[256] = {
 		[0x88] = &&FL(op_88), [0x89] = &&FL(op_89), [0x8a] = &&FL(op_8a), [0x8b] = &&FL(op_8b),
 		[0x8c] = &&FL(op_8c), [0x8d] = &&FL(op_8d), [0x8e] = &&FL(op_8e), [0x8f] = &&FL(op_8f),
 		[0x90] = &&FL(op_nop), [0x91 ... 0x97] = &&FL(op_xchg_ax),
-		[0x98] = &&FL(op_cbw), [0x99] = &&FL(op_cwd), [0x9a] = &&FL(op_callf),
+		[0x98] = &&FL(op_cbw), [0x99] = &&FL(op_cwd), [0x9a] = &&FL(op_callf), [0x9b] = &&FL(op_fwait),
 		[0x9c] = &&FL(op_pushf), [0x9d] = &&FL(op_popf), [0x9e] = &&FL(op_sahf), [0x9f] = &&FL(op_lahf),
 		[0xa0] = &&FL(op_a0), [0xa1] = &&FL(op_a1), [0xa2] = &&FL(op_a2), [0xa3] = &&FL(op_a3),
 		[0xa4] = &&FL(op_movsb), [0xa5] = &&FL(op_movs), [0xa6] = &&FL(op_cmpsb), [0xa7] = &&FL(op_cmps),
@@ -44,6 +44,9 @@ static const void *const FL(ops)[256] = {
 		[0xcd] = &&FL(op_int), [0xcf] = &&FL(op_iret),
 		[0xd0] = &&FL(op_grp2_b), [0xd1] = &&FL(op_grp2_v), [0xd2] = &&FL(op_grp2_b), [0xd3] = &&FL(op_grp2_v),
 		[0xd7] = &&FL(op_xlat),
+#ifdef FAST_X87
+		[0xd8 ... 0xdf] = &&FL(op_x87),
+#endif
 		[0xe0] = &&FL(op_loopne), [0xe1] = &&FL(op_loope), [0xe2] = &&FL(op_loop), [0xe3] = &&FL(op_jcxz),
 		[0xe4] = &&FL(op_in_ib), [0xe5] = &&FL(op_in_ib), [0xe6] = &&FL(op_out_ib), [0xe7] = &&FL(op_out_ib),
 		[0xe8] = &&FL(op_call), [0xe9] = &&FL(op_jmp_v), [0xea] = &&FL(op_jmpf), [0xeb] = &&FL(op_jmp_b),

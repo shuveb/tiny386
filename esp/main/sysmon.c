@@ -124,6 +124,19 @@ static void sysmon_task(void *arg)
 		}
 #endif
 #endif
+#ifdef JIT_MON
+		{
+			// kept by ../../fast/fast_jit.h; the first three are for the period, the rest totals
+			extern unsigned long jit_m_calls, jit_m_steps, jit_m_ids, jit_m_us, jit_n_compiled, jit_n_refused, jit_n_failed,
+				jit_n_dropped, jit_n_full, jit_code_bytes;
+			static unsigned long c0, s0, i0, u0;
+			const unsigned long c = jit_m_calls, s = jit_m_steps, i = jit_m_ids, u = jit_m_us;
+			fprintf(stderr, "sysmon:   jit %lu runs, %lu instructions in them, %lu id changes, %lu ms compiling; blocks: %lu compiled, %lu refused, %lu failed, %lu dropped, %lu times full, %lu KB of code\n",
+				c - c0, s - s0, i - i0, (u - u0) / 1000, jit_n_compiled, jit_n_refused, jit_n_failed, jit_n_dropped, jit_n_full,
+				jit_code_bytes >> 10);
+			c0 = c; s0 = s; i0 = i; u0 = u;
+		}
+#endif
 		for (int i = 0; i < n; i++) {
 			// percent of one core, in tenths
 			unsigned p = (unsigned) ((uint64_t) st[i].ulRunTimeCounter * 1000 / dt);

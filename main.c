@@ -135,8 +135,30 @@ int main(int argc, char *argv[])
 		term = term_init(pc->vga, put_key, pc->kbd);
 	load_bios_and_reset(pc);
 
+	/* TINY386_DUMP_SECS=n: after n seconds print the text screen and exit (for unattended test runs) */
+	const char *dump = getenv("TINY386_DUMP_SECS");
+	if (dump && atoi(dump) <= 0) {
+		fprintf(stderr, "TINY386_DUMP_SECS: not a number of seconds: %s\n", dump);
+		return 1;
+	}
+	const time_t dump_at = dump ? time(NULL) + atoi(dump) : 0;
+
 	pc->boot_start_time = get_uticks();
 	for (; g_running && pc->shutdown_state != 8;) {
+		if (dump && time(NULL) >= dump_at) {
+			for (int y = 0; y < 25; y++) {
+				char ln[81];
+				int e = 0;
+				for (int x = 0; x < 80; x++) {
+					uint8_t c = vga_mem_read(pc->vga, 0x18000 + 2 * (y * 80 + x));
+					ln[x] = c >= 32 && c < 127 ? c : c ? '.' : ' ';
+					if (ln[x] != ' ') e = x + 1;
+				}
+				ln[e] = 0;
+				puts(ln);
+			}
+			return 0;
+		}
 		pc_step(pc);
 		pc_vga_step(pc);
 		if (use_term)

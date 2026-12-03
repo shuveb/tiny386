@@ -22,6 +22,21 @@ typedef u16 __attribute__((may_alias)) u16a;
 typedef u32 __attribute__((may_alias)) u32a;
 #endif
 
+#if defined(FAST_PD) && defined(PD_STATS)
+#define PDS_EARLY
+#include "fast_pd_stats.h"
+#undef PDS_EARLY
+#else
+#define PDS(n) ((void) 0)
+#define PDS_SLOW(ins) ((void) 0)
+#define PDS_TICK(cpu) ((void) 0)
+#endif
+
+/* x87 instructions call fpu.c from the handlers (FAST_VERIFY cannot redo them: the x87 state isn't compared) */
+#if defined(I386_ENABLE_FPU) && !defined(FAST_VERIFY)
+#define FAST_X87
+#endif
+
 /* ---- TLB: linear page -> host address of RAM */
 #define FTLB_N 1024
 struct ftlb_entry {
@@ -46,8 +61,10 @@ static inline struct ftlb_entry *ftlb_for(CPUI386 *cpu)
 	return ftlb_both[(cpu->cr0 & CR0_PG) && cpu->cpl == 3];
 }
 
+static unsigned ftlb_flushes;
 static void ftlb_flush(CPUI386 *cpu)
 {
+	ftlb_flushes++;
 	for (int k = 0; k < 2; k++)
 		for (int i = 0; i < FTLB_N; i++)
 			ftlb_both[k][i].rtag = ftlb_both[k][i].wtag = -1;
@@ -72,6 +89,7 @@ static inline void ftlb_check(CPUI386 *cpu)
 /* host address of a size-byte access, filling the TLB; NULL if not plain RAM, across pages, or faulting */
 static noinline u8 *ftlb_miss(CPUI386 *cpu, uword lin, int size, int write)
 {
+	PDS(tlb_miss);
 	if ((lin & 0xfff) > 0x1000 - size)
 		return NULL;
 	uword pg = lin >> 12;
@@ -109,12 +127,14 @@ static noinline uword fast_mmio_addr(CPUI386 *cpu, uword lin, int size, int writ
 
 static inline u32 fast_io_read(CPUI386 *cpu, uword paddr, int size)
 {
+	PDS(mmio);
 	return size == 1 ? cpu->cb.iomem_read8(cpu->cb.iomem, paddr) :
 	       size == 2 ? cpu->cb.iomem_read16(cpu->cb.iomem, paddr) : cpu->cb.iomem_read32(cpu->cb.iomem, paddr);
 }
 
 static inline void fast_io_write(CPUI386 *cpu, uword paddr, int size, u32 v)
 {
+	PDS(mmio);
 	if (size == 1) cpu->cb.iomem_write8(cpu->cb.iomem, paddr, v);
 	else if (size == 2) cpu->cb.iomem_write16(cpu->cb.iomem, paddr, v);
 	else cpu->cb.iomem_write32(cpu->cb.iomem, paddr, v);
@@ -444,6 +464,25 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 		JUMP_BELOW; \
 	} while (0)
 #define JUMP_ABS(neweip) do { pc = (const u8 *) (ipd + (uword) (neweip)); PD_JUMPED; JUMP_BELOW; } while (0)
+	/* Stores that aren't a uop's (fast_pd.h): the blocks are checked again before they run if one may have
+	 * been to their code. FAST_WROTE: size bytes (128 at most) at p; FAST_WROTE_PAGE: anywhere in p's page;
+	 * FAST_WROTE_ANY: anywhere. */
+#ifdef FAST_PD
+#define FAST_CODELN(a) (pd_codeln[(a) >> 12] >> (((a) >> 7) & 31) & 1)
+#define FAST_WROTE(p, size) do { \
+		const uword _wp = (uword) ((const u8 *) (p) - cpu->phys_mem), _we = _wp + (size) - 1; \
+		if (unlikely(_we < pd_ram && (FAST_CODELN(_wp) || FAST_CODELN(_we)))) pd_ep++; \
+	} while (0)
+#define FAST_WROTE_PAGE(p) do { \
+		const uword _wp = (uword) ((const u8 *) (p) - cpu->phys_mem); \
+		if (unlikely(_wp < pd_ram && pd_codeln[_wp >> 12])) pd_ep++; \
+	} while (0)
+#define FAST_WROTE_ANY() ((void) pd_ep++)
+#else
+#define FAST_WROTE(p, size) ((void) 0)
+#define FAST_WROTE_PAGE(p) ((void) 0)
+#define FAST_WROTE_ANY() ((void) 0)
+#endif
 	/* host address of a memory operand, or the instruction goes to tiny386. The tag is compared with the
 	 * page of the last byte, so an access across pages misses (and ftlb_miss refuses it). */
 #define FPTR(p, sg, off, size, wr) do { \
@@ -455,6 +494,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			p = (u8 *) (uintptr_t) (_lin + _e->delta); \
 		else if (!(p = ftlb_miss(cpu, _lin, (size), (wr)))) \
 			goto slow; \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 	/* as FPTR, but an access that isn't to RAM goes to LABEL (mlin, msize set) to try MMIO */
 #define FPTR_IO(p, sg, off, size, wr, LABEL) do { \
@@ -469,6 +509,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 			msize = (size); \
 			goto LABEL; \
 		} \
+		if (wr) FAST_WROTE(p, size); \
 	} while (0)
 #define EA_OFF(off, m) \
 	seg = SEG_OVERRIDE; \
@@ -502,6 +543,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 		cpu->ip = EIP_OF(ins); \
 		cpu->next_ip = EIP_OF(pc); \
 		if (!(call)) goto fault; \
+		FAST_WROTE_ANY(); \
 		ftlb_check(cpu); \
 		eip = cpu->next_ip; \
 		if ((cpu->flags & VM) != vm0 || (cpu->intr && (cpu->flags & IF))) { FV_END(eip); goto out_ip; } \
@@ -528,6 +570,9 @@ reload:   /* after mode, CS or segments changed outside the handlers; eip: the n
 	DISPATCH;
 refill:   /* the next instruction is outside the window */
 	eip = EIP_OF(pc);
+#ifdef FAST_JIT
+refill_eip:
+#endif
 	WINDOW(eip);
 	PD_ENTER;
 	DISPATCH;
@@ -619,6 +664,10 @@ out_ip:
 	FAST_COUNT();
 	return true;
 
+#ifdef FAST_X87
+x87_fault:   /* fpu.c raised an exception */
+	cpu->ip = EIP_OF(ins);
+#endif
 fault:	/* an exception at the current instruction (cpu->excno): counted with it, as cpu_exec1 counts */
 	FV_SKIP;
 	FAST_COUNT();
@@ -626,6 +675,8 @@ fault:	/* an exception at the current instruction (cpu->excno): counted with it,
 	return false;
 
 slow:	/* the current instruction goes to tiny386 */
+	PDS(slow);
+	PDS_SLOW(ins);
 	eip = EIP_OF(ins);
 slow_eip:
 	cpu->next_ip = eip;
@@ -633,6 +684,7 @@ slow_eip:
 	{
 		bool ok = cpu_exec1(cpu, 1);
 		cpu->ifetch.paddr = 0;
+		FAST_WROTE_ANY();
 		if (!ok) {
 			FAST_COUNT();
 			return false;
@@ -694,6 +746,7 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 	if (cpu != ftlb_cpu || cpu->phys_mem != ftlb_mem)
 		ftlb_cr0 = -1;   /* another CPU or RAM: flush */
 	int ret = fast_exec(cpu, stepcount);
+	PDS_TICK(cpu);
 	cpu->ifetch.paddr = 0;
 	if (!ret) {
 		bool pusherr = false;

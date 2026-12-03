@@ -5,9 +5,9 @@
 
 	// FAST_VERIFY checks each uop as an instruction
 #ifdef FAST_VERIFY
-#define PD_BEGIN do { ins = bh + pu->ip; FV_BEGIN; } while (0)
+#define PD_BEGIN do { PDS_UOP(); ins = bh + pu->ip; FV_BEGIN; } while (0)
 #else
-#define PD_BEGIN do { } while (0)
+#define PD_BEGIN do { PDS_UOP(); } while (0)
 #endif
 #define PD_NEXTIP (bh + pu[1].ip)
 #define PD_NEXT do { FV_END(EIP_OF(PD_NEXTIP)); --steps; pu++; goto *pu->h; } while (0)
@@ -26,6 +26,7 @@
 			msize = (size); \
 			goto MISS; \
 		} \
+		PDS_MEM(p); \
 		if (wr) PD_WROTE(p, size); \
 	} while (0)
 	// a store to a line with blocks' code marks the blocks it overlaps
@@ -126,6 +127,7 @@ pd_cwde: { PD_BEGIN; sreg32(0, sext16(lreg16(0))); PD_NEXT; }
 pd_cwd: { PD_BEGIN; sreg16(2, sext16(-(sext16(lreg16(0)) >> 31))); PD_NEXT; }
 pd_cdq: { PD_BEGIN; sreg32(2, sext32(-(sext32(lreg32(0)) >> 31))); PD_NEXT; }
 pd_nop: { PD_BEGIN; PD_NEXT; }
+pd_fwait: { PD_BEGIN; if (unlikely((cpu->cr0 & 0xa) == 0xa)) goto pd_slow; PD_NEXT; }
 
 	// ---- shifts and rotates: by an immediate (or 1), by CL
 #define PD_SHIFT1(N, SFX, SZ, OP, LR, SR, LM, SM) \
@@ -213,9 +215,9 @@ pd_lods_io: {
 pd_in_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; fw8(0, cpu->cb.io_read8(cpu->cb.io, PORT)); PD_NEXT; } \
 pd_in_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; sreg16(0, cpu->cb.io_read16(cpu->cb.io, PORT)); PD_NEXT; } \
 pd_in_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; sreg32(0, cpu->cb.io_read32(cpu->cb.io, PORT)); PD_NEXT; } \
-pd_out_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write8(cpu->cb.io, PORT, fr8(0)); PD_NEXT; } \
-pd_out_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write16(cpu->cb.io, PORT, lreg16(0)); PD_NEXT; } \
-pd_out_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write32(cpu->cb.io, PORT, lreg32(0)); PD_NEXT; }
+pd_out_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write8(cpu->cb.io, PORT, fr8(0)); FAST_WROTE_ANY(); PD_NEXT; } \
+pd_out_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write16(cpu->cb.io, PORT, lreg16(0)); FAST_WROTE_ANY(); PD_NEXT; } \
+pd_out_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write32(cpu->cb.io, PORT, lreg32(0)); FAST_WROTE_ANY(); PD_NEXT; }
 	PD_IO(i, pu->i)
 	PD_IO(dx, lreg16(2))
 	// ---- segment registers (protected mode: set_seg), PUSHA POPA ENTER, POP to memory
@@ -310,11 +312,11 @@ pd_calli_mw: { PD_BEGIN; PD_MEM(p, 2, 0); uword _v = fm16(p); PD_STACK(s, -2, 2,
 pd_calli_md: { PD_BEGIN; PD_MEM(p, 4, 0); uword _v = fm32(p); PD_STACK(s, -4, 4, 1); SP_ADD(-4); fs32(s, EIP_OF(PD_NEXTIP)); PD_JUMP((const u8 *) (ipd + _v)); }
 
 	// ---- between blocks
-pd_end: { pc = bh + pu->ip; lk = &((struct pd_uop *) pu)->link; goto pd_go; }
+pd_end: { PDS_UOP(); pc = bh + pu->ip; lk = &((struct pd_uop *) pu)->link; goto pd_go; }
 pd_leave: { static struct pd_block *none; none = NULL; pc = bh + pu->ip; lk = &none; goto pd_go; }   // after pd_wrote cut the block
 pd_classic:   // unknown instruction, by fast_ops.h; with steps = 0 its NEXT exits to out, which returns here
+	PDS_UOP();
 	pc = bh + pu->ip;
-	if (pu->rm) pd_ep++;   // may write code
 	if (pu->r) DISPATCH;   // STI, MOV SS, POP SS: fast_ops.h up to its next jump
 	lk = &((struct pd_uop *) pu)->link;
 	pd_saved = steps;
@@ -338,7 +340,6 @@ pd_jumped:   // from fast_ops.h, after a jump to pc
 	if (unlikely(--steps < 0)) goto out;
 	if (unlikely((uintptr_t) pc - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) goto refill;
 pd_enter:   // pc in the code window: run blocks from there
-	pd_ep++;   // fast_ops.h may have written code
 	bk = pd_get(cpu, pc, win_end, code16);
 pd_try:   // bk from pd_get: checked
 	if (unlikely(!bk || !bk->n)) DISPATCH;
@@ -346,6 +347,7 @@ pd_try:   // bk from pd_get: checked
 	bk->dhi = 0;
 	goto pd_start;
 pd_run:   // bk from a link
+	PDS(link_hit);
 	if (bk->ep != pd_ep) {   // may have been written since checked
 		if (bk->dhi && bk->dep == pd_ep && pd_patch(cpu, bk)) {   // only by uops: patch in place
 			bk->ep = pd_ep;
@@ -359,22 +361,97 @@ pd_run:   // bk from a link
 		bk->ep = pd_ep;
 	}
 pd_start:
+	PDS(blocks_run);
+#ifdef PD_STATS
+	bk->runs++;
+#endif
 	pd_cur = bk;
 	bh = bk->host;
+#ifdef FAST_JIT
+	/* native code for the block's first uops, once it has run often enough; it may go on into other blocks' */
+	{
+		const unsigned jbad = nullsegs | (sp_mask == 0xffff ? JIT_SP32 : JIT_SP16);
+		if ((bk->native || (unlikely(++bk->jruns == JIT_HOT) && JIT_COMPILE(cpu, bk, EIP_OF(bh)))) &&
+		    likely(bk->jeip == EIP_OF(bh) && !(jbad & bk->jsegs)) && bk->jn >= JIT_ENTER_MIN) {
+#ifdef JIT_VERIFY
+			const CPUI386 jv_snap = *cpu;
+			const int jv_steps = steps;
+			const struct pd_block *jv_bk = bk;
+			const uword jv_eip = EIP_OF(bh);
+#endif
+			jit_steps = steps;
+			if (unlikely(pd_ep != jit_id_ep || jbad != jit_bad || cpu->seg[SEG_CS].base != jit_id_cs ||
+				     ftlb_flushes != jit_id_flushes || ftlb != jit_id_tlb)) {
+				if (unlikely(!++jit_id)) jit_id_wrap();
+#ifdef JIT_MON
+				jit_m_ids++;
+#endif
+#ifdef JIT_STATS
+				if (pd_ep != jit_id_ep) jit_n_id_ep++; else jit_n_id_ctx++;
+#endif
+				jit_id_ep = pd_ep;
+				jit_bad = jbad;
+				jit_id_cs = cpu->seg[SEG_CS].base;
+				jit_id_flushes = ftlb_flushes;
+				jit_id_tlb = ftlb;
+			}
+			const unsigned r = jit_tramp(bk->native, cpu);
+			bk = jit_bk;
+			pd_cur = bk;
+			bh = bk->host;
+#ifdef JIT_MON
+			jit_m_calls++;
+			jit_m_steps += steps - jit_steps;
+#endif
+#ifdef JIT_STATS
+			jit_n_calls++;
+			jit_n_steps += steps - jit_steps;
+			if (r & JIT_TAKEN) jit_n_taken++, jit_n_why[jit_why & 15]++;
+			else jit_n_at[jit_index(&bk->u[r & 0xffff])]++;
+#endif
+			steps = jit_steps;
+			pu = &bk->u[r & 0xffff];
+			/* the eip to go on at */
+			const uword jx = !(r & JIT_TAKEN) ? bk->jeip + pu->ip : r & JIT_IND ? jit_target :
+					 r & JIT_REL16 ? (bk->jeip + pu[1].ip + pu->i) & 0xffff : bk->jeip + pu[1].ip + pu->i;
+#ifdef JIT_VERIFY
+			jit_verify(cpu, &jv_snap, jv_bk, bk, jv_steps - steps, jv_eip, jx, r);
+#endif
+			if (unlikely((uintptr_t) bh - (uintptr_t) win_lo >= (uintptr_t) win_end - (uintptr_t) win_lo)) {
+				/* left in a block of another page: the handlers' window is to be there */
+				if (steps < 0) {
+					cpu->next_ip = jx;
+					goto out_ip;
+				}
+				eip = jx;
+				goto refill_eip;
+			}
+			if (r & JIT_TAKEN) {
+				pc = (const u8 *) (ipd + jx);
+				lk = &((struct pd_uop *) pu)->link;
+				goto pd_go;
+			}
+			goto *pu->h;
+		}
+	}
+#endif
 	pu = bk->u;
 	goto *pu->h;
 pd_slow:   // the uop's instruction to tiny386
+	PDS(pd_slow);
 	ins = bh + pu->ip;
 	goto slow;
 
 #ifdef PD_X87_ENABLED
 pd_x87_reg: {
+	PDS_UOP();
 	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
 	if (unlikely(!fpu_exec1(cpu->fpu, cpu, pu->i, pu->r, pu->rm))) goto pd_x87_fault;
 	PD_NEXT;
 }
 
 pd_x87_mem: {
+	PDS_UOP();
 	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
 	PD_EA(off);
 	bool store = pu->r != 0;
@@ -383,6 +460,15 @@ pd_x87_mem: {
 	u8 *p;
 	PD_PTR(p, pu->sg, off, 8, store, pd_slow);
 	fpu_move_real64(cpu->fpu, pu->r, p);
+	PD_NEXT;
+}
+
+pd_x87_memx: {
+	PDS_UOP();
+	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
+	PD_EA(off);
+	if (unlikely(!fpu_exec2(cpu->fpu, cpu, pu->i >> 8, pu->i & 7, pu->r, pu->sg, off))) goto pd_x87_fault;
+	if (pu->rm) pd_ep++;   // stored: may have written code
 	PD_NEXT;
 }
 
