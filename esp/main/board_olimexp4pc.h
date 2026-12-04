@@ -117,6 +117,9 @@
 #define NO_WIFI
 
 #define MIXER_BUF_LEN 512
+// Audio measurements and recording (audiodbg.c): "dm audio", "dm audio rec",
+// GET /api/debug/audio.  Off: switch it on to look into bad sound.
+//#define AUDIO_DEBUG
 #define I2S_MCLK 13
 #define I2S_BCLK 12
 #define I2S_WS   10

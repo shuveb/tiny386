@@ -599,12 +599,18 @@ void vga_task(void *arg)
 	 * 0, so a task of priority 0 takes turns with the idle task, a tick
 	 * each, and a refresh took twice as long as the work in it.  The
 	 * audio task was created with priority 0 as well; put it above this
-	 * one, which waits busily between slices (usleep() in redraw()).
+	 * one, which waits busily between slices (usleep() in redraw()),
+	 * and above the web server and the disk manager's jobs: it needs a
+	 * millisecond in six, and must get it within the 30 ms the I2S
+	 * driver's buffers hold.
 	 */
+#ifndef AUDIO_TASK_PRIO
+#define AUDIO_TASK_PRIO 10
+#endif
 	vTaskPrioritySet(NULL, 1);
 	TaskHandle_t audio = xTaskGetHandle("i2s_task");
 	if (audio)
-		vTaskPrioritySet(audio, 2);
+		vTaskPrioritySet(audio, AUDIO_TASK_PRIO);
 
 	void *fb = NULL;
 	ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb));

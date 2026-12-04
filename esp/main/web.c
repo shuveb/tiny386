@@ -30,6 +30,9 @@
 #include "diskmgr.h"
 #include "imgio.h"
 #include "settings.h"
+#ifdef AUDIO_DEBUG
+#include "audiodbg.h"
+#endif
 
 #define IO_BUF   (32 * 1024)
 #define JSON_BUF (64 * 1024)
@@ -446,6 +449,28 @@ static esp_err_t settings_send(httpd_req_t *req)
 	jprintf("}");
 	return jsend(req);
 }
+
+#ifdef AUDIO_DEBUG
+/* the recording made with "dm audio rec": audiodbg.c */
+static esp_err_t audio_debug_get(httpd_req_t *req)
+{
+	size_t len;
+	if (!audiodbg_part(0, &len))
+		return send_error(req, 409, "No recording");
+	httpd_resp_set_type(req, "application/octet-stream");
+	for (int part = 0; part < 4; part++) {
+		const char *p = audiodbg_part(part, &len);
+		while (p && len) {
+			size_t n = len > 8192 ? 8192 : len;
+			if (httpd_resp_send_chunk(req, p, n) != ESP_OK)
+				return ESP_FAIL;
+			p += n;
+			len -= n;
+		}
+	}
+	return httpd_resp_send_chunk(req, NULL, 0);
+}
+#endif
 
 static esp_err_t settings_get_h(httpd_req_t *req)
 {
@@ -1299,6 +1324,9 @@ void web_start(void)
 		esp_err_t (*fn)(httpd_req_t *);
 	} routes[] = {
 		{ "/api/state", HTTP_GET, state_get },
+#ifdef AUDIO_DEBUG
+		{ "/api/debug/audio", HTTP_GET, audio_debug_get },
+#endif
 		{ "/api/drive/*", HTTP_PUT, drive_put },
 		{ "/api/reset", HTTP_POST, reset_post },
 		{ "/api/defaults", HTTP_POST, defaults_post },

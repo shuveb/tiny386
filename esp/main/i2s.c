@@ -5,6 +5,10 @@
 #include "freertos/idf_additions.h"
 #include "driver/i2s_std.h"
 #include "common.h"
+#ifdef AUDIO_DEBUG
+#include "esp_timer.h"
+#include "audiodbg.h"
+#endif
 
 static i2s_chan_handle_t                tx_chan;        // I2S tx channel handler
 void mixer_callback (void *opaque, uint8_t *stream, int free);
@@ -25,15 +29,30 @@ static void i2s_task(void *arg)
 			    pdFALSE,
 			    portMAX_DELAY);
 
+#ifdef AUDIO_DEBUG
+	audiodbg_attach(tx_chan);
+#endif
 	i2s_channel_enable(tx_chan);
 	for (;;) {
 		size_t bwritten;
+#ifdef AUDIO_DEBUG
+		static int16_t raw[MIXER_BUF_LEN];
+		audiodbg_begin();
+		int64_t t0 = esp_timer_get_time();
+#endif
 		memset(buf, 0, MIXER_BUF_LEN * 2);
 		mixer_callback(globals.pc, (uint8_t *) buf, MIXER_BUF_LEN * 2);
+#ifdef AUDIO_DEBUG
+		int64_t t1 = esp_timer_get_time();
+		memcpy(raw, buf, sizeof(raw));
+#endif
 		for (int i = 0; i < MIXER_BUF_LEN; i++) {
 			buf[i] = buf[i] / 16;
 		}
 		i2s_channel_write(tx_chan, buf, MIXER_BUF_LEN * 2, &bwritten, portMAX_DELAY);
+#ifdef AUDIO_DEBUG
+		audiodbg_chunk(raw, MIXER_BUF_LEN, t0, t1, esp_timer_get_time());
+#endif
 	}
 	i2s_channel_disable(tx_chan);
 }

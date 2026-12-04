@@ -28,6 +28,10 @@
 #include <stdlib.h>
 #include "adlib.h"
 
+#ifdef AUDIO_DEBUG
+void audiodbg_opl(int a, int v);
+#endif
+
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 //#define DEBUG
@@ -92,6 +96,9 @@ void adlib_write(void *opaque, uint32_t nport, uint32_t val)
     AdlibState *s = opaque;
     int a = nport & 3;
 
+#ifdef AUDIO_DEBUG
+    audiodbg_opl(a, val);
+#endif
     s->active = 1;
 //    AUD_set_active_out (s->voice, 1);
 

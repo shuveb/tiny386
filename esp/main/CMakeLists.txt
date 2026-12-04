@@ -66,6 +66,7 @@ ${JIT_SRC}
 "usb_hid.c"
 "usb_input.c"
 "sysmon.c"
+"audiodbg.c"
 "diskmgr.c"
 "overlay.c"
 "imgfs.c"

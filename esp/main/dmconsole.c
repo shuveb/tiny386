@@ -34,6 +34,9 @@
 
 #include "diskmgr.h"
 #include "settings.h"
+#ifdef AUDIO_DEBUG
+#include "audiodbg.h"
+#endif
 
 static const struct { const char *name; int code; } keys[] = {
 	{ "esc", 1 }, { "enter", 28 }, { "tab", 15 }, { "space", 57 }, { "bksp", 14 },
@@ -238,6 +241,14 @@ static void run(char *line)
 	} else if (strcmp(cmd, "set") == 0) {
 		cmd_set(a, b);
 		return;
+#ifdef AUDIO_DEBUG
+	} else if (strcmp(cmd, "audio") == 0) {
+		if (a && strcmp(a, "rec") == 0 && b)
+			printf("dm: %s\n", audiodbg_rec(atoi(b)) == 0 ? "recording" : "not started");
+		else
+			audiodbg_print();
+		return;
+#endif
 	} else if (strcmp(cmd, "heap") == 0) {
 		/* every block of the internal RAM drivers can use for DMA */
 		heap_caps_dump(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
