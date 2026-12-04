@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "freertos/freertos_debug.h"
 #include "esp_heap_caps.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,39 @@ static int by_runtime(const void *a, const void *b)
 		(y->ulRunTimeCounter < x->ulRunTimeCounter);
 }
 
+/*
+ * What uxTaskGetSystemState() gives, without its lock.  On two cores that
+ * call keeps interrupts off while it reads every task's stack for the
+ * high-water mark; with stacks in RTC RAM, which is slow, that took several
+ * milliseconds, the HDMI driver's frame interrupt came late and the screen
+ * flashed blue.  Here only the scheduler of this core is held, and the
+ * stacks are read with interrupts on.  A task that changes list on the other
+ * core meanwhile can be missed in one report.
+ */
+static int sysmon_snapshot(TaskStatus_t *st, int max, configRUN_TIME_COUNTER_TYPE *total)
+{
+	TaskIterator_t it = { 0 };
+	int n = 0;
+
+	vTaskSuspendAll();
+	while (n < max && xTaskGetNext(&it) != -1) {
+		if (!it.pxTaskHandle)
+			continue;
+		vTaskGetInfo(it.pxTaskHandle, &st[n], pdFALSE, eInvalid);
+		/* a task woken while the scheduler is held is in two lists */
+		int i;
+		for (i = 0; i < n && st[i].xHandle != st[n].xHandle; i++)
+			;
+		if (i < n)
+			continue;
+		st[n].usStackHighWaterMark = uxTaskGetStackHighWaterMark(it.pxTaskHandle);
+		n++;
+	}
+	*total = portGET_RUN_TIME_COUNTER_VALUE();
+	xTaskResumeAll();
+	return n;
+}
+
 static void sysmon_task(void *arg)
 {
 	static TaskStatus_t st[SYSMON_MAX_TASKS];
@@ -41,7 +75,7 @@ static void sysmon_task(void *arg)
 
 	for (;;) {
 		vTaskDelay(pdMS_TO_TICKS(SYSMON_PERIOD_MS));
-		int n = uxTaskGetSystemState(st, SYSMON_MAX_TASKS, &total);
+		int n = sysmon_snapshot(st, SYSMON_MAX_TASKS, &total);
 		configRUN_TIME_COUNTER_TYPE dt = total - prev_total;
 		prev_total = total;
 		if (n == 0 || dt == 0)
@@ -124,6 +158,25 @@ static void sysmon_task(void *arg)
 			d0 = d;
 #endif
 			n0 = ns; u0 = u; r0 = r;
+		}
+		{
+			// lcd_hdmi_lt8912b.c: frames sent to the HDMI bridge (60 a
+			// second), the time between two (16.7 ms), and the ones
+			// that came late: each of those is a blue flash
+			extern uint32_t hdmi_stat_frames, hdmi_stat_gap_max, hdmi_stat_gap_min;
+			extern volatile uint32_t hdmi_late_at[8], hdmi_late_gap[8], hdmi_late_n;
+			static uint32_t f0, late0;
+			uint32_t f = hdmi_stat_frames, late = hdmi_late_n;
+			fprintf(stderr, "sysmon:   hdmi %u frames sent, %u to %u us apart, %u late (%u since start)\n",
+				(unsigned) (f - f0), (unsigned) hdmi_stat_gap_min,
+				(unsigned) hdmi_stat_gap_max, (unsigned) (late - late0), (unsigned) late);
+			if (late - late0 > 8)
+				late0 = late - 8;
+			for (; late0 != late; late0++)
+				fprintf(stderr, "sysmon:   hdmi late frame at %u ms: %u us after the one before\n",
+					(unsigned) hdmi_late_at[late0 & 7], (unsigned) hdmi_late_gap[late0 & 7]);
+			f0 = f;
+			hdmi_stat_gap_max = 0; hdmi_stat_gap_min = ~0u;
 		}
 #ifdef VGA_LINE_TRACK
 		{

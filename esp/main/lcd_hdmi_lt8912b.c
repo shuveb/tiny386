@@ -38,6 +38,7 @@
 #include "esp_lcd_lt8912b.h"
 #include "esp_ldo_regulator.h"
 #include "driver/i2c_master.h"
+#include "esp_attr.h"
 
 #include "common.h"
 
@@ -265,6 +266,54 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 	hdmi_stat_us += t2 - t0;
 }
 
+/*
+ * For sysmon.c.  The DPI driver restarts the read-out of the frame buffer
+ * from its DMA interrupt, once a frame.  When that interrupt is held off for
+ * a few milliseconds (interrupts off on core 0: a long critical section) the
+ * read-out starts late, two frames go out broken and a capture card or
+ * monitor shows a blue flash of the whole screen.  So the time between two
+ * of these interrupts is watched: 16.7 ms when all is well.
+ *
+ * hdmi_stat_frames: frames sent.  hdmi_stat_gap_min/max: shortest and longest
+ * time between two, in us (sysmon.c resets them).  hdmi_late_at/gap: a ring
+ * of the late ones (time in ms since start, gap in us), hdmi_late_n counts
+ * them.
+ */
+#define HDMI_LATE_US 18000
+uint32_t hdmi_stat_frames, hdmi_stat_gap_max, hdmi_stat_gap_min = ~0u;
+volatile uint32_t hdmi_late_at[8], hdmi_late_gap[8], hdmi_late_n;
+
+static IRAM_ATTR bool hdmi_frame_done(esp_lcd_panel_handle_t panel,
+				      esp_lcd_dpi_panel_event_data_t *edata, void *ctx)
+{
+	static int64_t last;
+	int64_t now = esp_timer_get_time();
+	if (last) {
+		uint32_t gap = (uint32_t) (now - last);
+		if (gap > hdmi_stat_gap_max)
+			hdmi_stat_gap_max = gap;
+		if (gap < hdmi_stat_gap_min)
+			hdmi_stat_gap_min = gap;
+		if (gap > HDMI_LATE_US) {
+			hdmi_late_at[hdmi_late_n & 7] = (uint32_t) (now / 1000);
+			hdmi_late_gap[hdmi_late_n & 7] = gap;
+			hdmi_late_n++;
+		}
+	}
+	last = now;
+	hdmi_stat_frames++;
+	return false;
+}
+
+static void hdmi_watch_start(esp_lcd_panel_handle_t panel)
+{
+	const esp_lcd_dpi_panel_event_callbacks_t cbs = {
+		.on_refresh_done = hdmi_frame_done,
+	};
+	if (esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, NULL) != ESP_OK)
+		ESP_LOGW(TAG, "no frame callback: frames are not counted");
+}
+
 static esp_err_t hdmi_get_i2c_bus(i2c_master_bus_handle_t *bus)
 {
 	/* i2s.c already created the bus for the ES8311 on the same pins. */
@@ -397,6 +446,7 @@ void vga_task(void *arg)
 			ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 	ESP_LOGI(TAG, "HDMI FB @ %p (%d bytes)", fb, HDMI_FB_BYTES);
 
+	hdmi_watch_start(panel);
 	hdmi_fb = fb;
 	globals.panel = panel;
 	/* globals.panel_fb stays NULL: the emulator renders RGB565 into its
