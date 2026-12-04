@@ -9,6 +9,9 @@
  *   dm reset | dm defaults
  *   dm create NAME.IMG <MB> empty|freedos    (any size from 32 to 32768)
  *   dm format erase [exfat|fat32]            (an unreadable card only)
+ *   dm set                      the settings (settings.h) and their values
+ *   dm set <key> <value>        change one: dm set scale 4:3, dm set volume 60
+ *   dm set defaults
  *   dm heap                     free memory by kind
  *   dm key <key>[+<key>...] ... keys through the keyboard path (so the hot
  *                               key and the menu see them): ctrl+alt+f12,
@@ -30,6 +33,7 @@
 #include "esp_heap_caps.h"
 
 #include "diskmgr.h"
+#include "settings.h"
 
 static const struct { const char *name; int code; } keys[] = {
 	{ "esc", 1 }, { "enter", 28 }, { "tab", 15 }, { "space", 57 }, { "bksp", 14 },
@@ -157,6 +161,50 @@ static void cmd_state(void)
 	       ip, overlay_is_open());
 }
 
+/* "dm set", "dm set scale 4:3", "dm set defaults" */
+static void cmd_set(const char *key, const char *text)
+{
+	char v[40], view[64] = "";
+	int id, value, err = SET_ERR_VALUE;
+	if (key && strcmp(key, "defaults") == 0 && !text) {
+		err = settings_defaults();
+	} else if (key && text) {
+		id = settings_find(key);
+		if (id < 0) {
+			printf("dm: no setting '%s'\n", key);
+			return;
+		}
+		err = settings_parse(id, text, &value);
+		if (!err)
+			err = settings_set(id, value);
+		if (!err)
+			err = settings_save();
+	} else if (key) {
+		printf("dm: dm set <key> <value>, dm set defaults, or dm set alone for the list\n");
+		return;
+	} else {
+		for (int i = 0; i < SET_COUNT; i++) {
+			const setting_info_t *in = settings_info(i);
+			settings_value_text(i, settings_get(i), v, sizeof(v));
+			printf("dm: set %s %s", in->key, v);
+			if (in->values) {
+				printf("   (");
+				for (int k = 0; in->values[k]; k++)
+					printf("%s%s", k ? " " : "", in->values[k]);
+				printf(")\n");
+			} else {
+				printf("   (%d to %d)\n", in->min, in->max);
+			}
+		}
+#ifdef USE_LCD_HDMI_LT8912B
+		lcd_view_describe(view, sizeof(view));
+#endif
+		printf("dm: picture %s\n", view);
+		return;
+	}
+	printf("dm: %s\n", settings_strerror(err));
+}
+
 static void run(char *line)
 {
 	char *cmd, *a, *b, *c;
@@ -187,6 +235,9 @@ static void run(char *line)
 		int drive = tolower((unsigned char) a[0]) - 'a';
 		if (drive >= 0 && drive < DM_NDRIVES && (cmd[0] == 'f') == (drive < DM_C))
 			err = diskmgr_set(drive, strcmp(b, "-") == 0 ? NULL : b);
+	} else if (strcmp(cmd, "set") == 0) {
+		cmd_set(a, b);
+		return;
 	} else if (strcmp(cmd, "heap") == 0) {
 		/* every block of the internal RAM drivers can use for DMA */
 		heap_caps_dump(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);

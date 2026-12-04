@@ -11,11 +11,13 @@ import { Alert } from "@/components/ui/alert";
 import DrivesPage from "@/pages/Drives";
 import ImagesPage from "@/pages/Images";
 import BrowsePage from "@/pages/Browse";
+import SettingsPage from "@/pages/Settings";
 
 const TABS = [
   { page: "drives", href: "#/drives", label: "Drives" },
   { page: "images", href: "#/images", label: "Images" },
   { page: "browse", href: "#/browse", label: "Browse" },
+  { page: "settings", href: "#/settings", label: "Settings" },
 ] as const;
 
 let timeSent = false;
@@ -106,6 +108,8 @@ function Shell() {
           <DrivesPage />
         ) : route.page === "images" ? (
           <ImagesPage folder={route.folder} />
+        ) : route.page === "settings" ? (
+          <SettingsPage />
         ) : (
           <BrowsePage image={route.image} path={route.path} />
         )}

@@ -20,7 +20,9 @@
 
 // HDMI output is 1280x720@60Hz RGB888 (the mode Olimex validated on this
 // board).  The emulator renders an 800x600 RGB565 picture, landscape (no
-// SWAPXY); lcd_hdmi_lt8912b.c converts it and centres it in the HDMI frame.
+// SWAPXY); lcd_hdmi_lt8912b.c converts it and centres it in the HDMI frame,
+// or scales the video mode's part of it up as far as the frame goes without
+// changing its shape (a setting).
 #define BPP 16
 // FULL_UPDATE is not set: text cells are redrawn only when they change.
 // redraw() waits 0.9ms after every slice, which usleep() does busily: 29ms a
@@ -46,6 +48,12 @@
 // Each look compares all the video memory on show with the kept copy, both
 // in PSRAM, which slows the emulated CPU down.
 #define VGA_GRAPHIC_FPS_CAP 10
+// The user can change it while the PC runs (settings.c): vga.c then reads
+// this variable, which starts as the number above.
+#define VGA_GRAPHIC_FPS_VAR settings_graphics_fps
+// vga.c tells the HDMI driver which part of the 800x600 picture the video
+// mode fills (640x400, 720x400, 640x480 ...), for the scaled views.
+#define VGA_PICTURE_HOOK lcd_set_picture
 // The vertical retrace a program sees at port 3DAh comes this many times a
 // second, by the clock (vga.c).  Without this it follows the display task's
 // drawing, and with little to draw (VGA_LINE_TRACK) it is far too slow.
@@ -88,7 +96,8 @@
 
 // Disk manager: floppy and hard disk images are changed while the PC runs,
 // from an on-screen menu (Ctrl+Alt+F12, overlay.c) and a web page (web.c);
-// see diskmgr.h.
+// see diskmgr.h.  The same three front ends change the settings (picture
+// size, volume ...: settings.h).
 #define USE_DISKMGR
 // "dm ..." commands on the serial console, for test scripts (dmconsole.c).
 #define DISKMGR_CONSOLE

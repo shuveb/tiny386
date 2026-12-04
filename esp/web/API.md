@@ -1,6 +1,7 @@
 # Disk manager HTTP API
 
-Served by the board (`esp/main/web.c`) on port 80, no login. JSON bodies are UTF-8.
+Served by the board (`esp/main/web.c`) on port 80, no login. Besides the disks it has
+the board's settings (picture size, volume: "Settings" below). JSON bodies are UTF-8.
 Every error from an API route is an HTTP status with `{"error": "text for the user"}`:
 400 bad request, 404 not found, 409 in use / busy, 413 too big, 507 no space, 500 other.
 "The name is already taken" (an image, a folder, the target of a rename or of a file
@@ -228,6 +229,70 @@ separated, starting with `/` (`/GAMES/KEEN`).
   the 8.3 name rule (400); the folder it names must be there (404). 409 with
   `"code": "exists"` when `to` is taken; 400 for a folder moved into itself and for
   the top folder. The same path twice does nothing.
+
+## Settings
+
+What the user changes while the PC runs: how big its picture is on HDMI, the volume.
+The same settings are in the board's on-screen menu. A change is in force at once,
+without a reset of the PC, and is stored on the board.
+
+`GET /api/settings`
+
+```json
+{
+  "settings": [
+    {"key": "scale", "label": "Picture size", "help": "Actual size: ...",
+     "type": "choice", "value": "4:3", "default": "1x",
+     "choices": [{"value": "1x", "label": "Actual size"},
+                 {"value": "4:3", "label": "Full height, 4:3"},
+                 {"value": "square", "label": "Largest, square pixels"}]},
+    {"key": "filter", "label": "Scaling", "help": "...", "type": "choice",
+     "value": "smooth", "default": "smooth",
+     "choices": [{"value": "sharp", "label": "Sharp"}, {"value": "smooth", "label": "Smooth"}]},
+    {"key": "gfx_fps", "label": "Graphics refresh", "help": "...", "type": "number",
+     "value": 10, "default": 10, "min": 5, "max": 30, "step": 5, "unit": "per second",
+     "zero": null},
+    {"key": "volume", "label": "Volume", "help": "...", "type": "number",
+     "value": 80, "default": 80, "min": 0, "max": 100, "step": 5, "unit": "%", "zero": "Off"}
+  ],
+  "picture": "640x400 shown 960x720"
+}
+```
+
+- A setting of type `choice` has one of its `choices` as its value, a string; one of
+  type `number` a whole number from `min` to `max` (`step` is what a slider should move
+  by; every whole number in between is taken; `zero` is what the value 0 is called,
+  or null). `label`, `help` and the choices' labels
+  are text for the user. A page should show whatever is in the list: more settings
+  will come.
+- `scale`: `1x` shows the PC's picture a pixel for a pixel; `4:3` scales it up to the
+  full height of the 1280x720 frame, 960x720, the shape a PC monitor gives every video
+  mode; `square` scales it up as far as it goes with the shape of the picture as the
+  VGA puts it out (640x400 becomes 1152x720, and so does a 320x200 mode, which the
+  VGA puts out as 640x400; text of 720x400 becomes 1280x711). **No value
+  fills the frame by changing the picture's shape.** `filter` is how the scaled
+  picture is made: `smooth` (each pixel on HDMI is the mean of what it covers) or
+  `sharp` (nearest pixel).
+- `gfx_fps`: how often a second a graphics mode's video memory is looked at for
+  changes. `volume`: 0 is silence.
+- `picture`: the size of the PC's picture right now (its video mode) and the size it
+  is shown at on HDMI. After a change of `scale` it follows within a tenth of a
+  second or so, not in the answer to that request (up to a second while the board's
+  own menu is open). While that menu is open over a video mode smaller than the
+  menu, a scaled view shows the whole 800x600 buffer, and that is what this says.
+  When scaling cannot be done the text says so: `720x400 shown 720x400 (no memory
+  for scaling)`.
+
+`POST /api/settings` body `{"scale": "4:3", "volume": 60}`: any number of the settings,
+by `key`. All values are checked before one is changed: 400 for a value that is not
+one of the setting's (a number as a string, a choice that is not listed, a number
+outside `min` to `max` or not whole, `true`, `null`, a list) or a body that names no
+setting, and then nothing has changed.
+The answer is the same as `GET /api/settings` gives, after the change. 500 with the
+text "Changed, but it could not be stored: ..." when the values are in force but the
+board could not store them: they are gone at its next start.
+
+`POST /api/settings/defaults` puts every setting back to its `default`; same answers.
 
 ## Clock
 

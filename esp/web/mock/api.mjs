@@ -74,6 +74,70 @@ function image(folder, name, kind, size, root) {
   };
 }
 
+// The settings, as esp/main/settings.c has them.
+const SETTINGS = [
+  {
+    key: "scale", label: "Picture size", type: "choice", default: "1x",
+    help: "Actual size: one HDMI pixel for each dot the VGA puts out, small. Full height, 4:3: fills the height in the shape a PC monitor gives every mode. Largest, square pixels: as big as fits in the shape of the VGA's own dots (640x400 for a 320x200 mode); text fills the width. The picture is never pulled out of shape to fill the screen. Bigger pictures cost the PC some speed.",
+    choices: [
+      { value: "1x", label: "Actual size" },
+      { value: "4:3", label: "Full height, 4:3" },
+      { value: "square", label: "Largest, square pixels" },
+    ],
+  },
+  {
+    key: "filter", label: "Scaling", type: "choice", default: "smooth",
+    help: "For the two scaled sizes. Smooth: even letters and lines, slightly soft edges. Sharp: hard edges, but some rows and columns come out thicker than others.",
+    choices: [
+      { value: "sharp", label: "Sharp" },
+      { value: "smooth", label: "Smooth" },
+    ],
+  },
+  {
+    key: "gfx_fps", label: "Graphics refresh", type: "number", default: 10, min: 5, max: 30, step: 5, unit: "per second", zero: null,
+    help: "How often a second a graphics picture is looked at for changes. More is smoother to watch and leaves the PC less time: games get fewer frames of their own done. Text is not affected.",
+  },
+  {
+    key: "volume", label: "Volume", type: "number", default: 80, min: 0, max: 100, step: 5, unit: "%", zero: "Off",
+    help: "Of the headphone socket: Sound Blaster, AdLib and the PC speaker together. 0 is silence.",
+  },
+];
+const SETTINGS_NOT_STORED = "Changed, but it could not be stored: it is gone at the next start";
+
+/** "640x400 shown 960x720": the picture's size and what the scale setting makes of it on 1280x720. */
+function pictureText() {
+  const [w, h] = S.mode.split("x").map(Number);
+  let dw = w, dh = h;
+  if (S.settings.scale === "4:3") [dw, dh] = [960, 720];
+  else if (S.settings.scale === "square") {
+    if (720 * w <= 1280 * h) [dw, dh] = [Math.floor((720 * w) / h) & ~3, 720];
+    else [dw, dh] = [1280, Math.floor((1280 * h) / w)];
+  }
+  return `${w}x${h} shown ${dw}x${dh}`;
+}
+function settingsJson() {
+  return { settings: SETTINGS.map((d) => ({ ...d, value: S.settings[d.key] })), picture: pictureText() };
+}
+/** POST /api/settings: every setting in the body is checked before one is changed. */
+async function settingsPost(req, res) {
+  const body = await readJson(req);
+  if (!body) return fail(res, 400, "Bad request");
+  const changes = {};
+  for (const d of SETTINGS) {
+    if (!(d.key in body)) continue;
+    const v = body[d.key];
+    const good = d.type === "choice"
+      ? typeof v === "string" && d.choices.some((c) => c.value === v)
+      : typeof v === "number" && Number.isInteger(v) && v >= d.min && v <= d.max;
+    if (!good) return fail(res, 400, `Not a value for ${d.key}`);
+    changes[d.key] = v;
+  }
+  if (Object.keys(changes).length === 0) return fail(res, 400, "No setting in the request");
+  Object.assign(S.settings, changes);
+  if (S.settingsFail) return fail(res, 500, SETTINGS_NOT_STORED);
+  send(res, 200, settingsJson());
+}
+
 function reset() {
   const images = new Map();
   const add = (im) => images.set(im.id, im);
@@ -143,6 +207,9 @@ function reset() {
     jobTimer: S?.jobTimer ?? null,
     clockOffset: 0,
     resets: 0,
+    settings: Object.fromEntries(SETTINGS.map((d) => [d.key, d.default])),
+    settingsFail: false, // POST /api/settings changes the value but answers "not stored" (500)
+    mode: "720x400",     // the size of the PC's picture (its video mode)
   };
   if (S.jobTimer) clearInterval(S.jobTimer);
   S.jobTimer = null;
@@ -768,6 +835,17 @@ function mockSet(res, q) {
   if (q.has("jobms")) S.jobMs = Math.max(200, Number(q.get("jobms")) || 5000);
   if (q.has("free")) S.sdFreeOverride = q.get("free") === "" ? null : Number(q.get("free"));
   if (q.has("foreign")) S.foreign.add(q.get("foreign"));
+  if (flag("settingsfail") !== null) S.settingsFail = flag("settingsfail");
+  if (/^[1-9]\d{2}x[1-9]\d{2}$/.test(q.get("mode") ?? "")) S.mode = q.get("mode");
+  // a setting changed on the board itself (its on-screen menu): set=volume:40
+  if (q.has("set")) {
+    // (at the first colon: a value may have one, "4:3")
+    const text = q.get("set");
+    const key = text.slice(0, text.indexOf(":"));
+    const value = text.slice(text.indexOf(":") + 1);
+    const d = SETTINGS.find((x) => x.key === key);
+    if (d) S.settings[key] = d.type === "number" ? Number(value) : value;
+  }
   if (q.has("busy")) {
     const im = S.images.get(q.get("busy"));
     if (im) im.busy = 1;
@@ -781,6 +859,7 @@ function mockSet(res, q) {
     free: S.sdFreeOverride, fs: S.sdFs, sderror: S.sdNote, partfail: S.partFail,
     upload: S.upload && { id: S.upload.id, total: S.upload.total, received: S.upload.received },
     receiving: S.receiving, last: S.last, resets: S.resets, clock: now(),
+    settings: S.settings, settingsfail: S.settingsFail, mode: S.mode,
   });
 }
 
@@ -861,6 +940,15 @@ export async function handle(req, res) {
         }, 3000);
         send(res, 202, { ok: true });
       }
+    } else if (what === "settings" && n === 2 && m === "GET") {
+      send(res, 200, settingsJson());
+    } else if (what === "settings" && n === 2 && m === "POST") {
+      await settingsPost(req, res);
+    } else if (what === "settings" && a === "defaults" && n === 3 && m === "POST") {
+      await consume(req);
+      for (const d of SETTINGS) S.settings[d.key] = d.default;
+      if (S.settingsFail) fail(res, 500, SETTINGS_NOT_STORED);
+      else send(res, 200, settingsJson());
     } else if (what === "upload" && n === 2 && m === "DELETE") {
       S.upload = null;
       ok(res);

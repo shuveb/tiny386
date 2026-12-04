@@ -58,6 +58,7 @@ ${JIT_SRC}
 "lcd_axs15231b.c"
 "lcd_st7701.c"
 "lcd_hdmi_lt8912b.c"
+"hdmi_scale.c"
 "lcd_elecrow7s3.c"
 "sdmmc_crc_wrap.c"
 "i2s.c"
@@ -72,6 +73,7 @@ ${JIT_SRC}
 "mkfat16.c"
 "dmsys.c"
 "dmconsole.c"
+"settings.c"
 "eth.c"
 "web.c"
 ${WEB_UI_FILES}
@@ -106,6 +108,7 @@ set_source_files_properties("../../i8042.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../vga.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("../../pc.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("lcd_hdmi_lt8912b.c" PROPERTIES COMPILE_FLAGS "-O3")
+set_source_files_properties("hdmi_scale.c" PROPERTIES COMPILE_FLAGS "-O3")
 set_source_files_properties("../../ne2000.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../sb16.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../i8257.c" PROPERTIES COMPILE_FLAGS "-Wno-all")

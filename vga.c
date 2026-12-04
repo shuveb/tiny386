@@ -239,6 +239,16 @@ static int after_eq(uint32_t a, uint32_t b)
     return (a - b) < (1u << 31);
 }
 
+#ifdef VGA_PICTURE_HOOK
+void VGA_PICTURE_HOOK(int x, int y, int w, int h);
+#endif
+#ifdef VGA_GRAPHIC_FPS_VAR
+/* the cap is a setting (esp/main/settings.c): a variable, never 0 */
+extern volatile int VGA_GRAPHIC_FPS_VAR;
+#undef VGA_GRAPHIC_FPS_CAP
+#define VGA_GRAPHIC_FPS_CAP VGA_GRAPHIC_FPS_VAR
+#endif
+
 static void simplefb_clear(FBDevice *fb_dev)
 {
     memset(fb_dev->fb_data, 0, fb_dev->width * fb_dev->height * (BPP / 8));
@@ -1014,6 +1024,11 @@ static void vga_text_refresh(VGAState *s,
     x1 = (fb_dev->width - width1) / 2;
     y1 = (fb_dev->height - height1) / 2;
     int stride = fb_dev->stride;
+#ifdef VGA_PICTURE_HOOK
+    /* the display driver is told where the picture is (it may show only
+       that part, scaled up); when that changes all of it is drawn below */
+    VGA_PICTURE_HOOK(x1, y1, width1, height1);
+#endif
     if (x1 != s->last_text_x1 || y1 != s->last_text_y1 ||
         width1 != s->last_text_w1 || height1 != s->last_text_h1) {
         /* another size or place: what the last one left around it goes,
@@ -1383,6 +1398,10 @@ static void vga_graphic_refresh(VGAState *s,
         w = wx;
 #endif
     uint32_t plane_mask = s->ar[0x12];
+#if defined(VGA_PICTURE_HOOK) && !defined(SCALE_3_2) && !defined(SCALE_2_1) && !defined(SWAPXY)
+    /* as in vga_text_refresh(): a new size is drawn whole below */
+    VGA_PICTURE_HOOK((wx - w) / 2, (hx - h) / 2, w, h);
+#endif
     /* Every pixel of the picture is drawn each time, so all a clear is
        needed for is what lay outside the picture when it changes size, and
        so place.  Clearing only then keeps the flicker away (43b4b85). */

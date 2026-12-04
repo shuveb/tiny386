@@ -50,7 +50,29 @@ static i2s_chan_handle_t                rx_chan;        // I2S rx channel handle
 #include "esp_codec_dev_defaults.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_vol.h"
+#include "settings.h"   /* i2s_set_volume() */
 static const char *TAG = "i2s";
+
+static esp_codec_dev_handle_t codec_handle;
+/* what the user set (settings.c), also before the codec is there */
+static int codec_volume = 80;
+
+/* 0 (silent) .. 100.  0, or -1 when the codec did not take it.  Callers
+   are kept apart by settings.c's lock; the registers go over I2C. */
+int i2s_set_volume(int percent)
+{
+	codec_volume = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	if (!codec_handle)
+		return 0;       /* es8311_codec_init() will set it */
+	int vol = esp_codec_dev_set_out_vol(codec_handle, codec_volume);
+	int mute = esp_codec_dev_set_out_mute(codec_handle, codec_volume == 0);
+	if (vol != ESP_CODEC_DEV_OK || mute != ESP_CODEC_DEV_OK) {
+		ESP_LOGE(TAG, "volume %d not set: codec errors %d (volume), %d (mute)",
+			 codec_volume, vol, mute);
+		return -1;
+	}
+	return 0;
+}
 
 static esp_err_t es8311_codec_init(void)
 {
@@ -112,7 +134,7 @@ static esp_err_t es8311_codec_init(void)
 		.codec_if = es8311_if,
 		.data_if = data_if,
 	};
-	esp_codec_dev_handle_t codec_handle = esp_codec_dev_new(&dev_cfg);
+	codec_handle = esp_codec_dev_new(&dev_cfg);
 	assert(codec_handle);
 
 	/* Specify the sample configurations and open the device */
@@ -128,7 +150,8 @@ static esp_err_t es8311_codec_init(void)
 	}
 
 	/* Set the initial volume and gain */
-	if (esp_codec_dev_set_out_vol(codec_handle, 80) != ESP_CODEC_DEV_OK) {
+	if (esp_codec_dev_set_out_vol(codec_handle, codec_volume) != ESP_CODEC_DEV_OK ||
+	    esp_codec_dev_set_out_mute(codec_handle, codec_volume == 0) != ESP_CODEC_DEV_OK) {
 		ESP_LOGE(TAG, "set output volume failed");
 		return ESP_FAIL;
 	}

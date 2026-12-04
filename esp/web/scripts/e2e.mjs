@@ -1013,6 +1013,99 @@ try {
   n = requests.filter((q) => q.endsWith("/api/state")).length - n0;
   check(n === 1, `polling resumes at once when the tab is shown (${n})`);
 
+  // ---- Settings ----------------------------------------------------------------
+  step = "settings";
+  console.log("Settings");
+  await mock("reset=1");
+  const card = (key) => page.getByTestId(`setting-${key}`);
+  const settingOf = async (key) => (await mock("")).settings[key];
+  const posts = () => requests.filter((r) => r === `POST ${BASE}/api/settings`).length;
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(card("scale").getByText("Picture size"), "Settings page lists Picture size");
+  await expect(card("filter").getByText("Scaling", { exact: true }), "and Scaling");
+  await expect(card("gfx_fps").getByText("Graphics refresh"), "and Graphics refresh");
+  await expect(card("volume").getByText("Volume", { exact: true }), "and Volume");
+  check(await card("scale").getByRole("radio", { name: /Actual size/ }).isChecked(), "Actual size is chosen at the start");
+  await expect(page.getByTestId("picture").getByText("720x400 shown 720x400"), "the picture's size on HDMI is shown (720x400 as it is)");
+  await expect(card("scale").getByText("never pulled out of shape"), "the help says the shape is kept");
+  check(await page.getByRole("button", { name: "Back to the defaults" }).isDisabled(), "Back to the defaults is off while nothing is changed");
+  await shot(page, "30-settings");
+
+  await card("scale").getByRole("radio", { name: /Full height, 4:3/ }).check();
+  await until(async () => (await settingOf("scale")) === "4:3", "choosing Full height, 4:3 sets scale on the board, with no Save button");
+  await expect(page.getByTestId("picture").getByText("720x400 shown 960x720"), "the picture is 960x720 now: the full height, 4:3");
+  check((await mock("")).resets === 0, "changing the picture size does not reset the PC");
+  await card("scale").getByRole("radio", { name: /square pixels/ }).check();
+  await expect(card("scale").getByText("Largest, square pixels"), "the third size is called Largest, square pixels");
+  await expect(page.getByTestId("picture").getByText("720x400 shown 1280x711"), "square pixels: text fills the width, 1280x711, the same shape as 720x400");
+  await mock("mode=640x480");
+  await expect(page.getByTestId("picture").getByText("640x480 shown 960x720"), "a new video mode on the PC is followed (640x480 shown 960x720)");
+  await card("filter").getByRole("radio", { name: "Sharp" }).check();
+  await until(async () => (await settingOf("filter")) === "sharp", "choosing Sharp sets filter on the board");
+
+  // a slider: sent once it rests, not at every step
+  const before = posts();
+  const volume = card("volume").getByRole("slider");
+  await volume.focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowLeft");
+  await expect(page.getByTestId("value-volume").getByText("60 %"), "the volume slider shows 60 % after four steps down");
+  await until(async () => (await settingOf("volume")) === 60, "the board's volume is 60");
+  check(posts() - before === 1, `four quick steps of the slider are one request (${posts() - before})`);
+  await volume.fill("0");
+  await expect(page.getByTestId("value-volume").getByText("Off"), "volume 0 is shown as Off");
+  await until(async () => (await settingOf("volume")) === 0, "the board's volume is 0");
+  await card("gfx_fps").getByRole("slider").fill("20");
+  await expect(page.getByTestId("value-gfx_fps").getByText("20 per second"), "graphics refresh shows 20 per second");
+  await until(async () => (await settingOf("gfx_fps")) === 20, "the board's graphics refresh is 20");
+
+  // what the on-screen menu changes turns up here
+  await mock("set=volume:35");
+  await expect(page.getByTestId("value-volume").getByText("35 %"), "a change made on the board itself is shown within a poll");
+  await mock("set=scale:4:3");
+  await until(() => card("scale").getByRole("radio", { name: /Full height, 4:3/ }).isChecked(), "and so is another picture size");
+  await mock("set=scale:1x");
+  await until(() => card("scale").getByRole("radio", { name: /Actual size/ }).isChecked(), "and the first again");
+
+  // a slider moved just before the page is left is still sent
+  await card("volume").getByRole("slider").fill("55");
+  await page.getByRole("link", { name: "Drives", exact: true }).click();
+  await until(async () => (await settingOf("volume")) === 55, "a slider moved just before leaving the page is sent all the same");
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await expect(page.getByTestId("value-volume").getByText("55 %"), "and is there on coming back");
+
+  // not stored: the board says so, and the page shows what is in force
+  await mock("settingsfail=1");
+  await card("scale").getByRole("radio", { name: /Full height, 4:3/ }).check();
+  await expect(page.getByText("could not be stored"), "a change the board could not store is reported");
+  check(await card("scale").getByRole("radio", { name: /Full height, 4:3/ }).isChecked(), "and the page shows it in force, as it is");
+  await mock("settingsfail=0");
+  await page.getByRole("button", { name: "Dismiss" }).first().click().catch(() => {});
+
+  await page.getByRole("button", { name: "Back to the defaults" }).click();
+  await expect(page.getByText("The settings are back to the defaults"), "Back to the defaults says it is done");
+  const after = (await mock("")).settings;
+  check(after.scale === "1x" && after.filter === "smooth" && after.gfx_fps === 10 && after.volume === 80,
+    `the board's settings are the defaults again (${JSON.stringify(after)})`);
+  await expect(page.getByTestId("value-volume").getByText("80 %"), "and the page shows them");
+
+  // the API's refusals
+  const post = async (body) => {
+    const res = await fetch(`${BASE}/api/settings`, { method: "POST", body: JSON.stringify(body) });
+    return [res.status, await res.json()];
+  };
+  check((await post({ scale: "stretch" }))[0] === 400, "an unknown picture size is refused (400): there is no stretching");
+  check((await post({ volume: 101 }))[0] === 400, "volume 101 is refused (400)");
+  check((await post({ volume: "80" }))[0] === 400, "a number sent as text is refused (400)");
+  check((await post({ nothing: 1 }))[0] === 400, "a body with no setting in it is refused (400)");
+  // (the bad one last: the good one before it must not have been taken on the way)
+  const [st, both] = await post({ scale: "4:3", volume: 101 });
+  check(st === 400 && (await settingOf("scale")) === "1x", "one bad value among several changes none of them");
+  check(both.error === "Not a value for volume", `and the answer names the setting (${both.error})`);
+  check((await post({ volume: 50.5 }))[0] === 400, "a volume that is no whole number is refused (400)");
+  check((await post({ scale: "4:3", volume: true }))[0] === 400 && (await settingOf("scale")) === "1x", "a value that is neither text nor number is refused (400), and nothing beside it is taken");
+  check((await post({ volume: -1 }))[0] === 400 && (await post({ gfx_fps: 31 }))[0] === 400, "numbers outside their ends are refused (400)");
+  check((await post({ scale: 1 }))[0] === 400 && (await post({ scale: null }))[0] === 400, "a number or null for a choice is refused (400)");
+
   // ---- Phone width and dark mode ---------------------------------------------
   step = "phone/dark";
   console.log("Phone width, dark mode");
@@ -1026,6 +1119,7 @@ try {
     ["#/drives", "20-phone-drives", "drive-a"],
     ["#/images/hdd", "21-phone-images", "image-hdd/GAMES.IMG"],
     ["#/browse/hdd/GAMES.IMG/GAMES", "22-phone-browse", "entry-KEEN"],
+    ["#/settings", "24-phone-settings", "setting-scale"],
   ]) {
     await p2.goto(BASE + "/" + hash);
     await p2.getByTestId(probe).waitFor();

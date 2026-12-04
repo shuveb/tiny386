@@ -29,8 +29,19 @@
 #include "../../pc.h"
 #include "common.h"
 #include "diskmgr.h"
+#include "settings.h"
 
 void lcd_draw_lines(const void *fb, int x, int y, int w, int h);
+#ifdef USE_LCD_HDMI_LT8912B
+/* lcd_hdmi_lt8912b.c: the window must be on show whatever part of the
+   picture a scaled view shows; and a view the user has just chosen is
+   taken up here, the display task being kept out while the menu is open */
+void lcd_view_hold(int x, int y, int w, int h);
+int lcd_view_sync(void);
+#else
+#define lcd_view_hold(x, y, w, h) ((void) 0)
+#define lcd_view_sync() 0
+#endif
 extern const uint8_t vgafont16[256 * 16];
 
 /* Linux input key codes, as usb_input.c sends them */
@@ -74,6 +85,7 @@ static dm_folder_t *ov_folders;
 static int ov_nimages, ov_nfolders;
 static int ov_cut;      /* the lists are not everything on the card */
 static int ov_shift;
+static int ov_push_all;     /* show() sends the whole picture, not only the window */
 
 int overlay_is_open(void)
 {
@@ -280,7 +292,13 @@ static void show(void)
 			}
 		}
 	}
-	lcd_draw_lines(ov_fb, WIN_X, WIN_Y, WIN_W, WIN_H);
+	/* another view (the menu's own setting, or one from the web page):
+	   the frame is black, all of the picture goes out again */
+	if (lcd_view_sync() || ov_push_all)
+		lcd_draw_lines(ov_fb, 0, 0, LCD_WIDTH, LCD_HEIGHT);
+	else
+		lcd_draw_lines(ov_fb, WIN_X, WIN_Y, WIN_W, WIN_H);
+	ov_push_all = 0;
 }
 
 static void fmt_size(int64_t size, char *out, size_t n)
@@ -718,10 +736,87 @@ static void format_dialog(void)
 		message("Not done", diskmgr_sd_error(), "Try another card, or format it on a computer.");
 }
 
+/* The settings: each is in force as soon as it is changed, so that the
+   picture's size can be judged behind the menu; they are stored on the way
+   out. */
+/* (the help lies between the list and the "Now:" line) */
+_Static_assert(8 + SET_COUNT + SET_HELP_LINES <= ROWS - 3, "no room for the settings' help");
+
+/* what settings_set(), settings_save() or settings_defaults() said, if it
+   was not SET_OK */
+static void settings_error(int err)
+{
+	if (err == SET_ERR_NOTSAVED)
+		message("Settings", "Changed, but it could not be stored:",
+			"it is gone at the next start.");
+	else if (err)
+		message("Settings", settings_strerror(err), NULL);
+}
+
+static void settings_dialog(void)
+{
+	enum { I_DEFAULTS = SET_COUNT, I_BACK, I_N };
+	int sel = 0;
+	char text[48], view[64];
+	for (;;) {
+		frame("Settings", "Up/Down move   Left/Right change   Esc back");
+		for (int i = 0; i < SET_COUNT; i++) {
+			settings_value_name(i, settings_get(i), text, sizeof(text));
+			line(2 + i, sel == i ? C_SEL : C_TEXT, " %-18s < %s >", settings_info(i)->label, text);
+		}
+		line(3 + SET_COUNT, sel == I_DEFAULTS ? C_SEL : C_TEXT, " Back to the defaults");
+		line(4 + SET_COUNT, sel == I_BACK ? C_SEL : C_TEXT, " Back");
+		for (int c = 1; c < COLS - 1; c++) {
+			ov_ch[6 + SET_COUNT][c] = 0xC4;
+			ov_col[6 + SET_COUNT][c] = C_FRAME;
+		}
+		if (sel < SET_COUNT) {
+			/* the help, a line at a time */
+			const char *p = settings_info(sel)->help;
+			for (int row = 8 + SET_COUNT; *p && row < ROWS - 3; row++) {
+				int n = (int) strcspn(p, "\n");
+				putf(row, 3, C_DIM, "%.*s", n, p);
+				p += n + (p[n] == '\n');
+			}
+		} else if (sel == I_DEFAULTS) {
+			put(8 + SET_COUNT, 3, C_DIM, "Every setting as it was when the board was new.");
+		}
+#ifdef USE_LCD_HDMI_LT8912B
+		/* (the view just chosen is taken up first, so that the line
+		   says what is on show) */
+		if (lcd_view_sync())
+			ov_push_all = 1;
+		lcd_view_describe(view, sizeof(view));
+		putf(ROWS - 3, 3, C_DIM, "Now: %s on HDMI.", view);
+#else
+		(void) view;
+#endif
+		show();
+		int k = getkey(1000);
+		if (k == K_UP)
+			sel = (sel + I_N - 1) % I_N;
+		else if (k == K_DOWN || k == K_TAB)
+			sel = (sel + 1) % I_N;
+		else if (k == K_HOME)
+			sel = 0;
+		else if (k == K_END)
+			sel = I_N - 1;
+		else if ((k == K_LEFT || k == K_RIGHT) && sel < SET_COUNT)
+			settings_error(settings_set(sel, settings_next(sel, k == K_RIGHT ? 1 : -1)));
+		else if ((k == K_ENTER || k == K_KPENTER || k == K_SPACE) && sel < SET_COUNT)
+			settings_error(settings_set(sel, settings_next(sel, 1)));
+		else if ((k == K_ENTER || k == K_KPENTER) && sel == I_DEFAULTS)
+			settings_error(settings_defaults());
+		else if (k == K_ESC || k == K_F12 || ((k == K_ENTER || k == K_KPENTER) && sel == I_BACK))
+			break;
+	}
+	settings_error(settings_save());
+}
+
 /* 1: leave the menu */
 static int main_menu(PC *pc)
 {
-	enum { I_A, I_B, I_C, I_D, I_CREATE, I_FORMAT, I_RESET, I_DEFAULTS, I_RESUME, I_N };
+	enum { I_A, I_B, I_C, I_D, I_CREATE, I_FORMAT, I_SETTINGS, I_RESET, I_DEFAULTS, I_RESUME, I_N };
 	int rows[I_N] = { 2, 3, 4, 5 };
 	static int sel;
 	char path[DM_PATH_MAX], text[COLS], ip[16], a[16], b[16];
@@ -735,7 +830,7 @@ static int main_menu(PC *pc)
 			rows[i] = i == I_FORMAT && !can_format ? -1 : row++;
 		if (rows[sel] < 0)
 			sel = I_CREATE;
-		frame("ESPC386 disks", "Up/Down move   Enter select   Esc resume");
+		frame("ESPC386", "Up/Down move   Enter select   Esc resume");
 		for (int d = 0; d < DM_NDRIVES; d++) {
 			diskmgr_drive_path(d, path);
 			describe(path, text, sizeof(text));
@@ -745,43 +840,44 @@ static int main_menu(PC *pc)
 		line(rows[I_CREATE], sel == I_CREATE ? C_SEL : C_TEXT, " Create hard disk image...");
 		if (can_format)
 			line(rows[I_FORMAT], sel == I_FORMAT ? C_SEL : C_TEXT, " Format SD card...");
+		line(rows[I_SETTINGS], sel == I_SETTINGS ? C_SEL : C_TEXT, " Settings (picture size, sound)...");
 		line(rows[I_RESET], sel == I_RESET ? C_SEL : C_TEXT, " Reset PC");
 		line(rows[I_DEFAULTS], sel == I_DEFAULTS ? C_SEL : C_TEXT, " Back to the drives in tiny386.ini");
 		line(rows[I_RESUME], sel == I_RESUME ? C_SEL : C_TEXT, " Resume");
 		for (int c = 1; c < COLS - 1; c++) {
-			ov_ch[12][c] = 0xC4;
-			ov_col[12][c] = C_FRAME;
+			ov_ch[13][c] = 0xC4;
+			ov_col[13][c] = C_FRAME;
 		}
 #ifdef USE_ETH
 		eth_get_ip(ip);
 		if (eth_failed())
-			put(14, 3, C_DIM, "Web:     the network did not start (see the serial log)");
+			put(15, 3, C_DIM, "Web:     the network did not start (see the serial log)");
 		else if (ip[0] && web_running())
-			putf(14, 3, C_TEXT, "Web:     http://%s.local   or   http://%s", eth_hostname(), ip);
+			putf(15, 3, C_TEXT, "Web:     http://%s.local   or   http://%s", eth_hostname(), ip);
 		else if (ip[0])
-			putf(14, 3, C_DIM, "Web:     off (web = 0 in tiny386.ini, or it did not start)");
+			putf(15, 3, C_DIM, "Web:     off (web = 0 in tiny386.ini, or it did not start)");
 		else
-			putf(14, 3, C_DIM, "Web:     %s", eth_link_up() ? "waiting for an address"
+			putf(15, 3, C_DIM, "Web:     %s", eth_link_up() ? "waiting for an address"
 			     : "no network cable");
 #else
 		(void) ip;
 #endif
 		if (diskmgr_sd_present() && diskmgr_sd_error()[0]) {
-			put(15, 3, C_TEXT, "SD card: its FLOPPY and HDD folders could not be made");
+			put(16, 3, C_TEXT, "SD card: its FLOPPY and HDD folders could not be made");
 		} else if (diskmgr_sd_present() && diskmgr_sd_space(&total, &free_bytes) == 0) {
 			fmt_size(free_bytes, a, sizeof(a));
 			fmt_size(total, b, sizeof(b));
-			putf(15, 3, C_TEXT, "SD card: %s free of %s, %s", a, b,
+			putf(16, 3, C_TEXT, "SD card: %s free of %s, %s", a, b,
 			     diskmgr_fs_name(diskmgr_sd_fs()));
 		} else if (diskmgr_sd_present()) {
-			put(15, 3, C_TEXT, "SD card: its free space could not be read");
+			put(16, 3, C_TEXT, "SD card: its free space could not be read");
 		} else if (sd_state == DM_SD_NONE) {
-			put(15, 3, C_DIM, "SD card: none (only the built-in images)");
+			put(16, 3, C_DIM, "SD card: none (only the built-in images)");
 		} else {
-			put(15, 3, C_TEXT, "SD card: cannot be read (it needs FAT32 or exFAT)");
+			put(16, 3, C_TEXT, "SD card: cannot be read (it needs FAT32 or exFAT)");
 		}
-		put(17, 3, C_DIM, "The PC is paused while this menu is open.");
-		put(18, 3, C_DIM, "Floppies change at once; changing a hard disk resets the PC.");
+		put(18, 3, C_DIM, "The PC is paused while this menu is open.");
+		put(19, 3, C_DIM, "Floppies change at once; changing a hard disk resets the PC.");
 		show();
 
 		int k = getkey(1000);
@@ -805,6 +901,8 @@ static int main_menu(PC *pc)
 				create_dialog();
 			} else if (sel == I_FORMAT) {
 				format_dialog();
+			} else if (sel == I_SETTINGS) {
+				settings_dialog();
 			} else if (sel == I_RESET) {
 				if (confirm("Reset PC", "Reset the emulated PC now?",
 					    "Anything not saved in the running program is lost.")) {
@@ -840,6 +938,7 @@ void overlay_run(void *opaque)
 		return;
 	}
 	overlay_vga_lock();     /* the display task is between two refreshes now */
+	lcd_view_hold(WIN_X, WIN_Y, WIN_W, WIN_H);
 	for (int y = 0; y < WIN_H; y++)
 		memcpy(ov_saved + y * WIN_W, ov_fb + (WIN_Y + y) * LCD_WIDTH + WIN_X, WIN_W * 2);
 	ov_shift = 0;
@@ -847,6 +946,7 @@ void overlay_run(void *opaque)
 	for (int y = 0; y < WIN_H; y++)
 		memcpy(ov_fb + (WIN_Y + y) * LCD_WIDTH + WIN_X, ov_saved + y * WIN_W, WIN_W * 2);
 	lcd_draw_lines(ov_fb, WIN_X, WIN_Y, WIN_W, WIN_H);
+	lcd_view_hold(0, 0, 0, 0);
 	pc->full_update = 2;    /* one whole redraw, whatever the renderer remembers */
 	ov_open = 0;
 	overlay_vga_unlock();

@@ -67,6 +67,39 @@ export interface BoardState {
   net: { ip: string; hostname: string };
   paused: boolean;
 }
+interface SettingBase {
+  /** "scale": its name in a POST /api/settings body */
+  key: string;
+  label: string;
+  /** a sentence or two for the user */
+  help: string;
+}
+/** A setting that is one of a list of named values. */
+export interface ChoiceSetting extends SettingBase {
+  type: "choice";
+  value: string;
+  default: string;
+  choices: { value: string; label: string }[];
+}
+/** A setting that is a whole number between min and max. */
+export interface NumberSetting extends SettingBase {
+  type: "number";
+  value: number;
+  default: number;
+  min: number;
+  max: number;
+  step: number;
+  unit: string;
+  /** what the value 0 is called ("Off"), if it has a name */
+  zero: string | null;
+}
+export type Setting = ChoiceSetting | NumberSetting;
+export interface Settings {
+  settings: Setting[];
+  /** what the PC shows and how big it is on HDMI right now: "640x400 shown 960x720" */
+  picture: string;
+}
+
 export interface FsEntry {
   name: string;
   dir: boolean;
@@ -160,6 +193,10 @@ export const api = {
   reset: () => request<Ok>("POST", "/api/reset"),
   defaults: () => request<Ok>("POST", "/api/defaults"),
   setTime: (local: string) => request<Ok>("POST", "/api/time", { local }),
+  settings: () => request<Settings>("GET", "/api/settings"),
+  /** In force at once and stored; the answer is all the settings as they are then. */
+  setSettings: (changes: Record<string, string | number>) => request<Settings>("POST", "/api/settings", changes),
+  settingsDefaults: () => request<Settings>("POST", "/api/settings/defaults"),
   /** Erases the card. Only an unreadable card is formatted. */
   formatSd: (fs: "exfat" | "fat32") => request<Ok>("POST", "/api/sd/format", { confirm: "erase", fs }),
   createImage: (folder: FolderId, name: string, size_mb: number, kind: "empty" | "freedos") =>

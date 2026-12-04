@@ -1,7 +1,7 @@
 # Disk manager web UI
 
 The page the board serves on port 80 to manage floppy and hard disk images of the
-emulated PC. Vite + React + TypeScript + Tailwind, shadcn/ui-style components in
+emulated PC, and to change its settings (picture size on HDMI, volume ...). Vite + React + TypeScript + Tailwind, shadcn/ui-style components in
 `src/components/ui/`. The HTTP API it talks to is in [`API.md`](API.md).
 
 The built, gzipped page is committed in `../main/www/` (`index.html.gz`, `app.js.gz`,
@@ -33,7 +33,10 @@ dev server. Its state is changed for testing with `GET /mock/set?...`:
 | `partfail=<n>` / `partfail=0` | part `n` of an image upload (1 = the first, or a whole upload) fails with a 500 after it arrived / none fails |
 | `jobfail=1` | the next "create hard disk" job fails half-way |
 | `jobms=<ms>` | how long a create job takes (default 5000) |
-| `reset=1` | back to the initial images and drives |
+| `settingsfail=1` / `settingsfail=0` | a change of settings takes effect but answers 500 "could not be stored" / is stored |
+| `set=<key>:<value>` | a setting changed on the board itself, as from its on-screen menu (`set=volume:40`, `set=scale:4:3`: the value is what follows the first colon) |
+| `mode=<W>x<H>` | the size of the PC's picture, its video mode (`mode=640x480`; 720x400 at the start) |
+| `reset=1` | back to the initial images, drives and settings |
 
 The answer is the mock's settings, with `upload` (the upload in parts in progress,
 between two parts), `receiving` (the image a request is bringing right now) and `last`

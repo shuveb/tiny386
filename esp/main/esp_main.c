@@ -26,6 +26,7 @@
 #include "esp_private/system_internal.h"
 #ifdef USE_DISKMGR
 #include "diskmgr.h"
+#include "settings.h"
 /* time the PC stood still with the disk menu open: not on its clock */
 static uint32_t clock_skipped;
 void emu_clock_skip(uint32_t us)
@@ -376,6 +377,8 @@ void app_main(void)
 	storage_init();
 #ifdef USE_DISKMGR
 	diskmgr_init();
+	/* (NVS is up: picture size, volume ... as the user left them) */
+	settings_init();
 #endif
 
 	esp_psram_init();

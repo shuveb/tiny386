@@ -9,7 +9,10 @@
  * HDMI runs at 1280x720@60Hz with an RGB888 frame buffer.  The VGA renderer
  * draws RGB565 into its own LCD_WIDTH x LCD_HEIGHT buffer; lcd_draw_lines()
  * (lcd_draw() without REDRAW_DIRECT) converts it and puts it in the middle
- * of the HDMI picture.
+ * of the HDMI picture: a pixel for a pixel, or, when the user asks for it
+ * (lcd_view_set(), settings.c), the part the guest's video mode fills scaled
+ * up to the frame's height, or to its width where that stops it first
+ * (hdmi_scale.c).  The shape is never changed to fill the frame.
  *
  * Things found on the board (IDF 6.0.3):
  *  - The frame buffer has to be RGB888.  Letting the DSI bridge convert
@@ -39,8 +42,12 @@
 #include "esp_ldo_regulator.h"
 #include "driver/i2c_master.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 
 #include "common.h"
+#include "hdmi_scale.h"
+#include "settings.h"   /* lcd_view_set(), lcd_view_describe() */
+#include "../../pc.h"
 
 /* HDMI mode: 1280x720@60Hz, 80MHz pixel clock (validated by Olimex) */
 #define HDMI_H_RES  1280
@@ -82,7 +89,6 @@ static bool slice_seen_valid[FB_SLICES];
  * draw function and in pc_vga_step() (render and draw). */
 uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
 
-void pc_vga_step(void *o);
 #ifdef USE_DISKMGR
 void overlay_vga_lock(void);
 void overlay_vga_unlock(void);
@@ -182,11 +188,143 @@ static inline uint32_t rgb565_to_888(uint32_t c)
 }
 
 /*
+ * The view: how the emulator's picture is put into the frame.
+ *
+ * HDMI_VIEW_1X shows the whole buffer, a pixel for a pixel, in the middle
+ * (the code below, as it always was).  The other views show only the part
+ * of the buffer the guest's video mode fills (vga.c says where that is,
+ * lcd_set_picture()), scaled up by hdmi_scale.c.
+ *
+ * Any task may ask for another view (lcd_view_set()); it is taken up by
+ * lcd_view_sync(), which only the task that draws may call: the display
+ * task, or the on-screen menu while it keeps the display task out.  A new
+ * view clears the frame, and the caller then has everything drawn again.
+ */
+static volatile int view_want = HDMI_VIEW_1X, filter_want = 1;
+static hdmi_scale_t scale;
+static bool scale_ready;        /* scale has its memory */
+static bool scaled;             /* lcd_draw_lines() goes through scale */
+/* what the frame was last laid out for (also when that could not be done
+   and the picture is unscaled instead: it is not tried again and again) */
+static int laid_view = HDMI_VIEW_1X, laid_smooth = 1;
+static int laid_sx, laid_sy, laid_sw = LCD_WIDTH, laid_sh = LCD_HEIGHT;
+/* the part of the buffer the video mode fills */
+static int pic_x, pic_y, pic_w = LCD_WIDTH, pic_h = LCD_HEIGHT;
+/* a part of the buffer that has to be on show (the menu's window), if any */
+static int hold_x, hold_y, hold_w, hold_h;
+static void hdmi_flush(int y, int h);
+
+void lcd_view_set(int view, int smooth)
+{
+	/* (settings.c only has the views there are: its table is checked
+	   against HDMI_VIEW_N) */
+	if (view >= 0 && view < HDMI_VIEW_N)
+		view_want = view;
+	filter_want = smooth != 0;
+}
+
+void lcd_view_hold(int x, int y, int w, int h)
+{
+	hold_x = x; hold_y = y; hold_w = w; hold_h = h;
+}
+
+/* What is shown where, as text for the console, the menu and the API:
+   "640x400 shown 960x720".  While the menu is open over a picture smaller
+   than its window, a scaled view shows the whole buffer, and that is said. */
+void lcd_view_describe(char *out, size_t size)
+{
+	if (scaled)
+		snprintf(out, size, "%dx%d shown %dx%d", scale.sw, scale.sh, scale.dw, scale.dh);
+	else
+		snprintf(out, size, "%dx%d shown %dx%d%s", pic_w, pic_h, pic_w, pic_h,
+			 view_want == HDMI_VIEW_1X ? "" :
+			 !scale_ready ? " (no memory for scaling)" : " (cannot be scaled)");
+}
+
+/* The whole frame black.  Flushed a few lines at a time: the cache is
+   written back with interrupts off, and all of the frame in one go would
+   hold up the frame interrupt (see "Blue flashes" in CLAUDE.md). */
+static void hdmi_clear(void)
+{
+	memset(hdmi_fb, 0, HDMI_FB_BYTES);
+	for (int y = 0; y < HDMI_V_RES; y += 16)
+		hdmi_flush(y, HDMI_V_RES - y < 16 ? HDMI_V_RES - y : 16);
+}
+
+/* 1: the view changed and the frame is black: draw everything again */
+int lcd_view_sync(void)
+{
+	int view = view_want, smooth = filter_want;
+	int sx = pic_x, sy = pic_y, sw = pic_w, sh = pic_h;
+	if (!hdmi_fb)
+		return 0;
+	if (!scale_ready)
+		view = HDMI_VIEW_1X;
+	if (hold_w > 0 && (hold_x < sx || hold_y < sy || hold_x + hold_w > sx + sw ||
+			   hold_y + hold_h > sy + sh)) {
+		/* the menu would not be all on show: the whole buffer then */
+		sx = sy = 0;
+		sw = LCD_WIDTH;
+		sh = LCD_HEIGHT;
+	}
+	if (view == HDMI_VIEW_1X) {
+		/* the whole buffer as it is, whatever the picture and the filter */
+		sx = sy = 0;
+		sw = LCD_WIDTH;
+		sh = LCD_HEIGHT;
+		smooth = laid_smooth;
+	}
+	if (view == laid_view && smooth == laid_smooth &&
+	    sx == laid_sx && sy == laid_sy && sw == laid_sw && sh == laid_sh)
+		return 0;
+	bool was_scaled = scaled;
+	scaled = false;
+	if (view != HDMI_VIEW_1X) {
+		int dx, dy, dw, dh;
+		hdmi_scale_fit(view, sw, sh, HDMI_H_RES, HDMI_V_RES, &dx, &dy, &dw, &dh);
+		scaled = hdmi_scale_setup(&scale, sx, sy, sw, sh, dx, dy, dw, dh, smooth) == 0;
+		if (!scaled)
+			ESP_LOGW(TAG, "a picture of %dx%d cannot be scaled to %dx%d: shown 1:1",
+				 sw, sh, dw, dh);
+	}
+	laid_view = view;
+	laid_smooth = smooth;
+	laid_sx = sx; laid_sy = sy; laid_sw = sw; laid_sh = sh;
+	if (!was_scaled && !scaled)
+		return 0;       /* a pixel for a pixel before and after */
+	hdmi_clear();
+	return 1;
+}
+
+/* vga.c (VGA_PICTURE_HOOK), on the display task: the video mode's picture
+   is this part of the buffer.  vga.c draws all of it after a change. */
+void lcd_set_picture(int x, int y, int w, int h)
+{
+	if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > LCD_WIDTH || y + h > LCD_HEIGHT) {
+		/* (vga.c keeps its picture inside the buffer: not expected) */
+		static bool warned;
+		if (!warned) {
+			warned = true;
+			ESP_LOGW(TAG, "picture %dx%d at %d,%d is not in the buffer: all of it is shown",
+				 w, h, x, y);
+		}
+		x = y = 0;
+		w = LCD_WIDTH;
+		h = LCD_HEIGHT;
+	}
+	if (x == pic_x && y == pic_y && w == pic_w && h == pic_h)
+		return;
+	pic_x = x; pic_y = y; pic_w = w; pic_h = h;
+	lcd_view_sync();
+}
+
+/*
  * redraw() calls this instead of lcd_draw() when REDRAW_DIRECT is defined:
  * convert columns x .. x + w - 1 (widened to whole groups of four pixels) of
  * lines y .. y + h - 1 of the emulator's picture (fb, RGB565,
  * LCD_WIDTH x LCD_HEIGHT) and flush them.  The caller only names lines
  * that were drawn on, so nothing is compared here.
+ * In a scaled view (see above) the part of the frame they reach is drawn.
  */
 uint32_t hdmi_stat_lines, hdmi_stat_sync_us, hdmi_stat_pixels;
 void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
@@ -199,6 +337,22 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 	}
 	if (h > LCD_HEIGHT - y)
 		h = LCD_HEIGHT - y;
+	if (scaled) {
+		int ox, oy, ow, oh;
+		if (h <= 0 || !hdmi_scale_span(&scale, x, y, w, h, &ox, &oy, &ow, &oh))
+			return;
+		int64_t t0 = esp_timer_get_time();
+		hdmi_stat_slices++;
+		hdmi_stat_lines += oh;
+		hdmi_stat_pixels += ow * oh;
+		hdmi_scale_draw(&scale, fb, LCD_WIDTH, hdmi_fb, ox, oy, ow, oh);
+		int64_t t1 = esp_timer_get_time();
+		hdmi_flush(oy, oh);
+		int64_t t2 = esp_timer_get_time();
+		hdmi_stat_sync_us += t2 - t1;
+		hdmi_stat_us += t2 - t0;
+		return;
+	}
 	/* whole groups of four pixels, for the word loop */
 	w += x & 3;
 	x &= ~3;
@@ -247,8 +401,18 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 #endif
 	}
 	int64_t t1 = esp_timer_get_time();
+	hdmi_flush(y + HDMI_Y_OFF, h);
+	int64_t t2 = esp_timer_get_time();
+	hdmi_stat_sync_us += t2 - t1;
+	hdmi_stat_us += t2 - t0;
+}
+
+/* lines y .. y + h - 1 of the frame out of the cache, to where the DMA
+   reads them */
+static void hdmi_flush(int y, int h)
+{
 	esp_err_t err = esp_cache_msync(
-			hdmi_fb + (y + HDMI_Y_OFF) * HDMI_H_RES * HDMI_BPP,
+			hdmi_fb + y * HDMI_H_RES * HDMI_BPP,
 			h * HDMI_H_RES * HDMI_BPP,
 			ESP_CACHE_MSYNC_FLAG_DIR_C2M |
 			ESP_CACHE_MSYNC_FLAG_UNALIGNED);
@@ -261,9 +425,6 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 				 esp_err_to_name(err), y, h);
 		}
 	}
-	int64_t t2 = esp_timer_get_time();
-	hdmi_stat_sync_us += t2 - t1;
-	hdmi_stat_us += t2 - t0;
 }
 
 /*
@@ -447,13 +608,20 @@ void vga_task(void *arg)
 
 	void *fb = NULL;
 	ESP_ERROR_CHECK(esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb));
-	memset(fb, 0, HDMI_FB_BYTES);
-	esp_cache_msync(fb, HDMI_FB_BYTES,
-			ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 	ESP_LOGI(TAG, "HDMI FB @ %p (%d bytes)", fb, HDMI_FB_BYTES);
+
+	/* for the scaled views; without it the picture stays unscaled */
+	void *mem = heap_caps_malloc(hdmi_scale_mem(HDMI_H_RES, HDMI_V_RES), MALLOC_CAP_SPIRAM);
+	if (mem) {
+		hdmi_scale_init(&scale, mem, HDMI_H_RES, HDMI_V_RES);
+		scale_ready = true;
+	} else {
+		ESP_LOGE(TAG, "no memory for scaling: the picture stays 1:1");
+	}
 
 	hdmi_watch_start(panel);
 	hdmi_fb = fb;
+	hdmi_clear();
 	globals.panel = panel;
 	/* globals.panel_fb stays NULL: the emulator renders RGB565 into its
 	 * own buffer and lcd_draw_lines() (or lcd_draw()) converts. */
@@ -471,6 +639,10 @@ void vga_task(void *arg)
 		/* not while the disk menu draws on the picture */
 		overlay_vga_lock();
 #endif
+		/* another view asked for: the frame is cleared, so all of the
+		   picture is drawn again, whatever the renderer remembers */
+		if (lcd_view_sync())
+			((PC *) globals.pc)->full_update = 2;
 		int64_t t0 = esp_timer_get_time();
 		pc_vga_step(globals.pc);
 		hdmi_stat_step_us += esp_timer_get_time() - t0;

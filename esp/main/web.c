@@ -1,5 +1,5 @@
 /*
- * Web server of the disk manager: the API in esp/web/API.md and the web UI
+ * Web server of the disk manager and the settings: the API in esp/web/API.md and the web UI
  * (esp/web/, built into www/ and embedded here gzip-compressed).
  *
  * One request is served at a time (esp_http_server's own task), so the
@@ -29,6 +29,7 @@
 
 #include "diskmgr.h"
 #include "imgio.h"
+#include "settings.h"
 
 #define IO_BUF   (32 * 1024)
 #define JSON_BUF (64 * 1024)
@@ -214,7 +215,8 @@ static int read_body(httpd_req_t *req, char *buf, size_t size)
 }
 
 /* "key": "value" | null | number, in a flat JSON object.
-   1: a string in out; 2: null; 3: a number in out; 0: no such key */
+   1: a string in out; 2: null; 3: a whole number in out; 0: no such key;
+   -1: the key is there with something else (true, 1.5, 1e3, a list) */
 static int json_get(const char *body, const char *key, char *out, size_t size)
 {
 	char pat[40];
@@ -245,7 +247,8 @@ static int json_get(const char *body, const char *key, char *out, size_t size)
 	while ((isdigit((unsigned char) *p) || *p == '-') && n + 1 < size)
 		out[n++] = *p++;
 	out[n] = 0;
-	return n ? 3 : 0;
+	/* a whole number ends at a comma, the brace or white space */
+	return n && (*p == ',' || *p == '}' || *p == 0 || isspace((unsigned char) *p)) ? 3 : -1;
 }
 
 /* ---- state ---- */
@@ -393,6 +396,106 @@ static esp_err_t time_post(httpd_req_t *req)
 	struct timeval tv = { .tv_sec = mktime(&tm) };
 	settimeofday(&tv, NULL);
 	return send_ok(req);
+}
+
+/* ---- settings ---- */
+
+static esp_err_t settings_send(httpd_req_t *req)
+{
+	char text[64];
+	jreset();
+	jprintf("{\"settings\":[");
+	for (int i = 0; i < SET_COUNT; i++) {
+		const setting_info_t *in = settings_info(i);
+		int v = settings_get(i);
+		jprintf("%s{\"key\":\"%s\",\"label\":", i ? "," : "", in->key);
+		jstr(in->label);
+		/* the help is in lines for the on-screen menu: one paragraph here */
+		jprintf(",\"help\":\"");
+		for (const char *p = in->help; *p; p++)
+			jprintf("%c", *p == '\n' ? ' ' : *p);
+		jprintf("\"");
+		if (in->values) {
+			jprintf(",\"type\":\"choice\",\"value\":\"%s\",\"default\":\"%s\",\"choices\":[",
+				in->values[v], in->values[in->def]);
+			for (int k = 0; in->values[k]; k++) {
+				jprintf("%s{\"value\":\"%s\",\"label\":", k ? "," : "", in->values[k]);
+				jstr(in->names[k]);
+				jprintf("}");
+			}
+			jprintf("]}");
+		} else {
+			jprintf(",\"type\":\"number\",\"value\":%d,\"default\":%d,\"min\":%d,"
+				"\"max\":%d,\"step\":%d,\"unit\":", v, in->def, in->min, in->max, in->step);
+			jstr(in->unit);
+			jprintf(",\"zero\":");
+			if (in->zero)
+				jstr(in->zero);
+			else
+				jprintf("null");
+			jprintf("}");
+		}
+	}
+#ifdef USE_LCD_HDMI_LT8912B
+	lcd_view_describe(text, sizeof(text));
+#else
+	text[0] = 0;
+#endif
+	jprintf("],\"picture\":");
+	jstr(text);
+	jprintf("}");
+	return jsend(req);
+}
+
+static esp_err_t settings_get_h(httpd_req_t *req)
+{
+	return settings_send(req);
+}
+
+/* {"scale": "4:3", "volume": 60}: any of the settings; all of them are
+   looked at before one is changed */
+static esp_err_t settings_post(httpd_req_t *req)
+{
+	char body[256], v[32], msg[80];
+	int value[SET_COUNT], given[SET_COUNT], n = 0;
+	if (read_body(req, body, sizeof(body)) != 0)
+		return send_error(req, 400, "Bad request");
+	for (int i = 0; i < SET_COUNT; i++) {
+		const setting_info_t *in = settings_info(i);
+		int t = json_get(body, in->key, v, sizeof(v));
+		given[i] = t != 0;
+		if (!t)
+			continue;
+		/* a named value comes as a string, a number as a number */
+		if (t != (in->values ? 1 : 3) || settings_parse(i, v, &value[i]) != SET_OK) {
+			snprintf(msg, sizeof(msg), "Not a value for %s", in->key);
+			return send_error(req, 400, msg);
+		}
+		n++;
+	}
+	if (!n)
+		return send_error(req, 400, "No setting in the request");
+	/* (the values are good: what can still go wrong is the sound chip) */
+	int err = SET_OK;
+	for (int i = 0; i < SET_COUNT; i++) {
+		if (given[i]) {
+			int e = settings_set(i, value[i]);
+			if (!err)
+				err = e;
+		}
+	}
+	int saved = settings_save();
+	if (err || saved)
+		return send_error(req, 500, settings_strerror(err ? err : saved));
+	return settings_send(req);
+}
+
+static esp_err_t settings_defaults_post(httpd_req_t *req)
+{
+	int err = settings_defaults();
+	if (err)
+		return send_error(req, 500, settings_strerror(err));
+	return settings_send(req);
 }
 
 /* Erases the card: the body has to say so, so that a stray POST does nothing.
@@ -1201,6 +1304,9 @@ void web_start(void)
 		{ "/api/defaults", HTTP_POST, defaults_post },
 		{ "/api/time", HTTP_POST, time_post },
 		{ "/api/sd/format", HTTP_POST, sd_format_post },
+		{ "/api/settings", HTTP_GET, settings_get_h },
+		{ "/api/settings", HTTP_POST, settings_post },
+		{ "/api/settings/defaults", HTTP_POST, settings_defaults_post },
 		{ "/api/images", HTTP_POST, images_post },
 		{ "/api/folders", HTTP_POST, folders_post },
 		{ "/api/folders/*", HTTP_DELETE, folder_delete },
