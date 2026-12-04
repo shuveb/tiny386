@@ -32,6 +32,7 @@ IDEIFState *ide_allocate(int irq, void *pic, void (*set_irq)(void *pic, int irq,
 int ide_attach(IDEIFState *s, int drive, const char *filename);
 int ide_attach_cd(IDEIFState *s, int drive, const char *filename);
 void ide_change_cd(IDEIFState *sif, int drive, const char *filename);
+int ide_change_hd(IDEIFState *sif, int drive, const char *filename);
 
 void ide_data_writew(void *opaque, uint32_t val);
 uint32_t ide_data_readw(void *opaque);

@@ -22,6 +22,8 @@ typedef struct EMULINK EMULINK;
 EMULINK *emulink_init();
 
 int emulink_attach_floppy(EMULINK *e, int i, const char *filename);
+void emulink_floppy_drives(EMULINK *e, int mask);
+int emulink_floppy_is_size(long size);
 uint32_t emulink_status_read(void *s);
 void emulink_cmd_write(void *s, uint32_t val);
 void emulink_data_write(void *s, uint32_t val);

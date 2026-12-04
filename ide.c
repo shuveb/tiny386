@@ -31,6 +31,23 @@
 //#include "cutils.h"
 #include "ide.h"
 
+#if defined(BUILD_ESP32) && defined(USE_DISKMGR)
+/* Image files through FatFs instead of stdio: off_t is 32 bits in this
+   toolchain, so fseeko() stops at 2 GB (esp/main/imgio.h).  The calls below
+   keep their meaning; nothing else in this file changes. */
+#include "esp/main/imgio.h"
+#define FILE imgio_t
+#define fopen imgio_fopen
+#define fclose imgio_fclose
+#define fseeko imgio_fseeko
+#define ftello imgio_ftello
+#define fread imgio_fread
+#define fwrite imgio_fwrite
+/* a read or write of the image that fails is an IDE error to the guest
+   (upstream goes on as if it had worked) */
+#define IDE_CHECK_IO
+#endif
+
 //#define DEBUG_IDE
 //#define DEBUG_IDE_ATAPI
 
@@ -385,6 +402,9 @@ struct IDEIFState {
 
     IDEState *cur_drive;
     IDEState *drives[2];
+    /* a hard disk whose image was taken out (ide_change_hd): kept, as there
+       is no way to give its memory back, and used again for the next image */
+    IDEState *spare[2];
     /* 0x3f6 command */
     uint8_t cmd;
 };
@@ -2005,7 +2025,14 @@ static int bf_read_async(BlockDevice *bs,
         }
     } else {
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
+#ifdef IDE_CHECK_IO
+        /* (a sector that could not be read is an error to the guest, not
+           whatever the buffer held) */
+        if (fread(buf, 1, n * SECTOR_SIZE, bf->f) != (size_t) n * SECTOR_SIZE)
+            return -1;
+#else
         fread(buf, 1, n * SECTOR_SIZE, bf->f);
+#endif
     }
     /* synchronous read */
     return 0;
@@ -2024,8 +2051,12 @@ static int bf_write_async(BlockDevice *bs,
         break;
     case BF_MODE_RW:
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
+#ifdef IDE_CHECK_IO
+        ret = fwrite(buf, 1, n * SECTOR_SIZE, bf->f) == (size_t) n * SECTOR_SIZE ? 0 : -1;
+#else
         fwrite(buf, 1, n * SECTOR_SIZE, bf->f);
         ret = 0;
+#endif
         break;
     case BF_MODE_SNAPSHOT:
         {
@@ -2430,6 +2461,119 @@ void ide_change_cd(IDEIFState *sif, int drive, const char *filename)
         s->cdrom_changed = 1;
         ide_set_irq(s);
     }
+}
+
+/*
+ * Put another image file in a hard disk drive while the machine runs, or
+ * take the image out (filename NULL): the drive then answers as absent.
+ * Unlike ide_attach() this does not exit when the file cannot be opened;
+ * the drive is then left as it was and -1 returned.  The guest has to be
+ * reset afterwards (the BIOS found the old disk), and the caller redoes
+ * ide_fill_cmos().
+ */
+int ide_change_hd(IDEIFState *sif, int drive, const char *filename)
+{
+    IDEState *s;
+    BlockDevice *bs;
+    BlockDeviceFile *bf;
+    FILE *f = NULL;
+    uint32_t cylinders;
+    int64_t size = 0;
+
+    if (drive < 0 || drive > 1)
+        return -1;
+    s = sif->drives[drive] ? sif->drives[drive] : sif->spare[drive];
+    if (s && (s->drive_kind != IDE_HD ||
+              s->bs->get_sector_count != bf_get_sector_count))
+        return -1; /* a CD or the raw SD card: not ours to change */
+    if (filename) {
+        f = fopen(filename, "r+b");
+        if (!f)
+            return -1;
+        /* (before the old image is let go: a file whose size cannot be
+           read leaves the drive as it was) */
+        if (fseeko(f, 0, SEEK_END) != 0 || (size = ftello(f)) < 512) {
+            fprintf(stderr, "ide: %s: its size cannot be read\n", filename);
+            fclose(f);
+            return -1;
+        }
+    }
+    if (s) {
+        bf = s->bs->opaque;
+#ifdef IDE_ENABLE_WRITE_GATHER
+        if (s->wcount && bf->f &&
+            bf_write_async(s->bs, s->wsector, s->wbuf, s->wcount, NULL, NULL) < 0)
+            fprintf(stderr, "ide: the last writes to drive %d's old image failed\n", drive);
+        s->wcount = 0;
+#endif
+        if (bf->f && fclose(bf->f) != 0)
+            fprintf(stderr, "ide: closing the old image of drive %d failed: "
+                    "its last writes may be lost\n", drive);
+        bf->f = NULL;
+    }
+    if (!filename) {
+        if (sif->cur_drive == s)
+            sif->cur_drive = NULL;
+        sif->spare[drive] = s;
+        sif->drives[drive] = NULL;
+        return 0;
+    }
+    if (!s) {
+        /* the drive was empty until now (not pcmalloc: little room there) */
+        s = calloc(1, sizeof(*s));
+        bs = calloc(1, sizeof(*bs));
+        bf = calloc(1, sizeof(*bf));
+        if (!s || !bs || !bf) {
+            free(s);
+            free(bs);
+            free(bf);
+            fclose(f);
+            return -1;
+        }
+        bs->opaque = bf;
+        bs->get_sector_count = bf_get_sector_count;
+        bs->read_async = bf_read_async;
+        bs->write_async = bf_write_async;
+        s->ide_if = sif;
+        s->bs = bs;
+        s->drive_kind = IDE_HD;
+    }
+    bs = s->bs;
+    bf = bs->opaque;
+    bf->mode = BF_MODE_RW;
+    bf->f = f;
+    bf->start_offset = 0; /* (the old format with a header is not taken here) */
+    bs->get_chs = NULL;
+    bf->nb_sectors = size / 512;
+
+    cylinders = bf->nb_sectors / (16 * 63);
+    if (cylinders > 16383)
+        cylinders = 16383;
+    else if (cylinders < 2)
+        cylinders = 2;
+    s->cylinders = cylinders;
+    s->heads = 16;
+    s->sectors = 63;
+    s->nb_sectors = bf->nb_sectors;
+    s->mult_sectors = MAX_MULT_SECTORS;
+    s->feature = 0;
+    s->error = 0;
+    s->nsector = 0;
+    s->sector = 0;
+    s->lcyl = 0;
+    s->hcyl = 0;
+    s->select = 0xa0;
+    s->status = READY_STAT | SEEK_STAT;
+    s->data_index = 0;
+    s->data_end = 0;
+    s->end_transfer_func = ide_transfer_stop;
+    s->req_nb_sectors = 0;
+    s->io_nb_sectors = 0;
+
+    sif->drives[drive] = s;
+    sif->spare[drive] = NULL;
+    sif->cur_drive = sif->drives[0];
+    return 0;
 }
 
 PCIDevice *piix3_ide_init(PCIBus *pci_bus, int devfn)

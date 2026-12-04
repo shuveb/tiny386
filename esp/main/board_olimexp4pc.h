@@ -78,6 +78,32 @@
 // Needs the esp_hal_usb changes from IDF release/v6.0 (see idf-patches/).
 #define USB_HOST_FSLS_ONLY
 
+// Stacks of tasks that are in no hurry come from the RTC RAM (31 KB, also
+// internal).  Without this everything goes into the first heap, which is
+// the only one drivers can use for DMA, and the Ethernet MAC finds no room.
+#define SLOW_TASK_STACK_CAPS MALLOC_CAP_RTCRAM
+// RTC RAM is slow, though: the audio task took 30% of a core instead of 1%
+// with its stack there.  Its stack goes into the SPM/TCM region (7 KB, fast).
+#define AUDIO_TASK_STACK_CAPS MALLOC_CAP_SPM
+
+// Disk manager: floppy and hard disk images are changed while the PC runs,
+// from an on-screen menu (Ctrl+Alt+F12, overlay.c) and a web page (web.c);
+// see diskmgr.h.
+#define USE_DISKMGR
+// "dm ..." commands on the serial console, for test scripts (dmconsole.c).
+#define DISKMGR_CONSOLE
+
+// Ethernet for the disk manager's web page: IP101 PHY at address 1, RMII
+// with the 50 MHz clock coming in from the PHY on GPIO50.  The RMII data
+// pins are the P4's defaults (TX_EN 49, TXD0 34, TXD1 35, CRS_DV 28,
+// RXD0 29, RXD1 30).  From Olimex's p4_board_demo (components/lan_test).
+#define USE_ETH
+#define ETH_PHY_ADDR 1
+#define ETH_PHY_RST_GPIO 51
+#define ETH_MDC_GPIO 31
+#define ETH_MDIO_GPIO 52
+#define ETH_RMII_CLK_GPIO 50
+
 // The board has no WiFi coprocessor.
 #define NO_WIFI
 

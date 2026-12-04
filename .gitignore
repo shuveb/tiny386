@@ -6,3 +6,7 @@ fmopl.inc
 .fast-*
 tiny386_headless
 *.dSYM/
+# other boards' build directories (reference builds), web UI build leftovers
+esp/build_*/
+esp/web/node_modules/
+esp/web/dist/

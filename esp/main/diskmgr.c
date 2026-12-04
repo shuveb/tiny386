@@ -1,0 +1,1003 @@
+/*
+ * Disk manager (see diskmgr.h).
+ *
+ * Everything that touches the PC, its floppy link or its IDE drives runs on
+ * the emulator's task: other tasks post one request at a time and wait.
+ * The drive choices are kept in NVS and win over the ini file's fda/fdb/hda/
+ * hdb at the next start; "-" stands for a drive left empty on purpose.
+ */
+#ifdef USE_DISKMGR
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_vfs_fat.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "ff.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
+
+#include "../../pc.h"
+#include "diskmgr.h"
+#include "imgio.h"
+
+static const char *TAG = "diskmgr";
+
+extern void *rawsd;   /* storage.c: the mounted card, or NULL */
+extern int storage_sd_unreadable;
+int storage_sd_format(int exfat, const char **why);
+
+static PC *dm_pc;
+static TaskHandle_t dm_emu_task;
+static SemaphoreHandle_t dm_lock;       /* the tables below */
+static SemaphoreHandle_t dm_req_lock;   /* one request at a time */
+static SemaphoreHandle_t dm_req_done;
+
+static char dm_cur[DM_NDRIVES][DM_PATH_MAX];   /* "" = empty */
+static char dm_ini[DM_NDRIVES][DM_PATH_MAX];
+static uint8_t dm_fixed[DM_NDRIVES];
+#define DM_NCLAIMS 6
+static char dm_claims[DM_NCLAIMS][DM_PATH_MAX];
+static int dm_sd;
+static int dm_sd_fs;                    /* DM_FS_..., once it has been read */
+static volatile int dm_sd_state;
+static const char *dm_sd_error = "";
+
+volatile int diskmgr_pending;
+#define PEND_REQUEST 1
+#define PEND_OVERLAY 2
+
+enum { REQ_SET, REQ_RESET, REQ_DEFAULTS };
+static struct {
+	int op, drive;
+	char path[DM_PATH_MAX];
+	int result;
+} dm_req;
+
+static dm_job_t dm_job;
+
+/* FAT16 to 2 GB, FAT32 above (mkfat16.c); 4 GB and up need an exFAT card */
+const int diskmgr_hd_sizes_mb[] = { 32, 64, 128, 256, 504, 1024, 2048,
+				    4096, 8192, 16384, 32768, 0 };
+
+static const char nvs_keys[DM_NDRIVES][2] = { "a", "b", "c", "d" };
+
+const char *diskmgr_strerror(int err)
+{
+	switch (err) {
+	case DM_OK: return "OK";
+	case DM_ERR_INUSE: return "The image is attached to a drive";
+	case DM_ERR_BUSY: return "The image is busy";
+	case DM_ERR_NOTFOUND: return "No such image";
+	case DM_ERR_KIND: return "Wrong kind of image for this drive";
+	case DM_ERR_OPEN: return "The image could not be opened";
+	case DM_ERR_TIMEOUT: return "The emulator did not answer";
+	case DM_ERR_FIXED: return "This drive is set in tiny386.ini and cannot be changed here";
+	case DM_ERR_NAME: return "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
+	case DM_ERR_EXISTS: return "An image of that name exists";
+	case DM_ERR_NOSPACE: return "Not enough space on the SD card";
+	case DM_ERR_NOSD:
+		return dm_sd_state == DM_SD_UNREADABLE ? "The SD card cannot be read: it needs formatting" :
+			dm_sd_state == DM_SD_FORMATTING ? "The SD card is being formatted" : "No SD card";
+	case DM_ERR_IO: return "Read or write error";
+	case DM_ERR_ARG: return "Bad request";
+	case DM_ERR_READONLY: return "Built-in images cannot be changed";
+	case DM_ERR_SDREADABLE: return "The SD card is readable: it is not formatted from here";
+	case DM_ERR_NOTSAVED: return "The drive is changed, but the choice could not be stored: it is lost at the next start";
+	case DM_ERR_NOMEM: return "Out of memory";
+	case DM_ERR_TOOBIG: return "The image is too big for the emulated drive (128 GB at most)";
+	case DM_ERR_FAT32CARD:
+		return "The SD card is not exFAT, and FAT32 holds no file of 4 GB or more: "
+		       "bigger images need a card formatted exFAT";
+	}
+	return "Error";
+}
+
+/* (not stat(): its size is 32 bits) */
+static int file_size(const char *path, int64_t *size)
+{
+	return imgio_stat(path, size);
+}
+
+int diskmgr_floppy_size(int64_t size)
+{
+	return size > 0 && size <= 4 * 1024 * 1024 && emulink_floppy_is_size((long) size);
+}
+
+static int has_prefix(const char *path, const char *dir)
+{
+	size_t n = strlen(dir);
+	return strncasecmp(path, dir, n) == 0 && path[n] == '/' &&
+		path[n + 1] && !strchr(path + n + 1, '/');
+}
+
+int diskmgr_is_builtin(const char *path)
+{
+	return has_prefix(path, DM_DIR_BUILTIN);
+}
+
+int diskmgr_name_ok(const char *name)
+{
+	int base = 0, ext = 0, dot = 0;
+	for (const char *p = name; *p; p++) {
+		unsigned char c = *p;
+		if (c == '.') {
+			if (dot || base == 0)
+				return 0;
+			dot = 1;
+			continue;
+		}
+		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		      (c && strchr("_-~!#$%&(){}@^'", c))))
+			return 0;
+		if (dot)
+			ext++;
+		else
+			base++;
+	}
+	return base >= 1 && base <= 8 && ext <= 3 && !(dot && ext == 0);
+}
+
+int diskmgr_image_name_ok(const char *name)
+{
+	size_t n = strlen(name);
+	return diskmgr_name_ok(name) && n > 4 && strcmp(name + n - 4, ".IMG") == 0;
+}
+
+int diskmgr_id_to_path(const char *id, char *path)
+{
+	const char *slash = strchr(id, '/');
+	const char *dir;
+	int builtin = 0;
+	if (!slash || !slash[1] || strchr(slash + 1, '/') ||
+	    strchr(slash + 1, '\\') || strstr(slash + 1, ".."))
+		return DM_ERR_ARG;
+	size_t n = slash - id;
+	if (n == 6 && strncmp(id, "floppy", 6) == 0)
+		dir = DM_DIR_FLOPPY;
+	else if (n == 3 && strncmp(id, "hdd", 3) == 0)
+		dir = DM_DIR_HDD;
+	else if (n == 7 && strncmp(id, "builtin", 7) == 0) {
+		dir = DM_DIR_BUILTIN;
+		builtin = 1;
+	}
+	else
+		return DM_ERR_ARG;
+	if (strlen(slash + 1) >= DM_NAME_MAX)
+		return DM_ERR_ARG;
+	if (!builtin && !diskmgr_image_name_ok(slash + 1))
+		return DM_ERR_NAME;
+	/* built-in ones are spelled as the ini file has them, but images only */
+	n = strlen(slash + 1);
+	if (builtin && (n < 5 || strcasecmp(slash + 1 + n - 4, ".img") != 0))
+		return DM_ERR_NAME;
+	snprintf(path, DM_PATH_MAX, "%s/%s", dir, slash + 1);
+	return DM_OK;
+}
+
+int diskmgr_path_to_id(const char *path, char *id)
+{
+	static const struct { const char *dir, *name; } dirs[] = {
+		{ DM_DIR_FLOPPY, "floppy" }, { DM_DIR_HDD, "hdd" },
+		{ DM_DIR_BUILTIN, "builtin" },
+	};
+	for (int i = 0; i < 3; i++) {
+		if (has_prefix(path, dirs[i].dir)) {
+			snprintf(id, DM_NAME_MAX + 8, "%s/%s", dirs[i].name,
+				 path + strlen(dirs[i].dir) + 1);
+			/* one spelling for a file, however the ini file wrote it */
+			for (char *p = strchr(id, '/'); *p; p++)
+				*p = toupper((unsigned char) *p);
+			return DM_OK;
+		}
+	}
+	id[0] = 0;
+	return DM_ERR_NOTFOUND;
+}
+
+/* floppy or hard disk, by where the image is; built-in ones by their size */
+static int image_kind(const char *path, int64_t size)
+{
+	if (has_prefix(path, DM_DIR_FLOPPY))
+		return DM_FLOPPY;
+	if (has_prefix(path, DM_DIR_HDD))
+		return DM_HD;
+	return size <= 2949120 && diskmgr_floppy_size(size) ? DM_FLOPPY : DM_HD;
+}
+
+static char in_use_locked(const char *path)
+{
+	for (int i = 0; i < DM_NDRIVES; i++)
+		if (dm_cur[i][0] && strcasecmp(dm_cur[i], path) == 0)
+			return 'a' + i;
+	return 0;
+}
+
+static int claimed_locked(const char *path)
+{
+	for (int i = 0; i < DM_NCLAIMS; i++)
+		if (dm_claims[i][0] && strcasecmp(dm_claims[i], path) == 0)
+			return 1;
+	return 0;
+}
+
+char diskmgr_in_use(const char *path)
+{
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	char c = in_use_locked(path);
+	xSemaphoreGive(dm_lock);
+	return c;
+}
+
+int diskmgr_acquire(const char *path)
+{
+	int ret = DM_ERR_BUSY;
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	if (in_use_locked(path)) {
+		ret = DM_ERR_INUSE;
+	} else if (!claimed_locked(path)) {
+		for (int i = 0; i < DM_NCLAIMS; i++) {
+			if (!dm_claims[i][0]) {
+				strlcpy(dm_claims[i], path, DM_PATH_MAX);
+				ret = DM_OK;
+				break;
+			}
+		}
+	}
+	xSemaphoreGive(dm_lock);
+	return ret;
+}
+
+void diskmgr_release(const char *path)
+{
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	for (int i = 0; i < DM_NCLAIMS; i++)
+		if (strcasecmp(dm_claims[i], path) == 0)
+			dm_claims[i][0] = 0;
+	xSemaphoreGive(dm_lock);
+}
+
+void diskmgr_drive_path(int drive, char *out)
+{
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	strlcpy(out, dm_cur[drive], DM_PATH_MAX);
+	xSemaphoreGive(dm_lock);
+}
+
+int diskmgr_drive_fixed(int drive)
+{
+	return dm_fixed[drive];
+}
+
+int diskmgr_sd_present(void)
+{
+	return dm_sd;
+}
+
+int diskmgr_sd_state(void)
+{
+	return dm_sd_state;
+}
+
+const char *diskmgr_sd_error(void)
+{
+	return dm_sd_error;
+}
+
+int diskmgr_sd_fs(void)
+{
+	FATFS *fs;
+	DWORD nclst;
+	char drv[8];
+	if (!dm_sd)
+		return DM_FS_NONE;
+	if (dm_sd_fs)
+		return dm_sd_fs;
+	/* FatFs tells the type only through the volume's own object (the first
+	   call counts the free clusters, as diskmgr_sd_space() would) */
+	snprintf(drv, sizeof(drv), "%d:", ff_diskio_get_pdrv_card(rawsd));
+	FRESULT fr = f_getfree(drv, &nclst, &fs);
+	if (fr != FR_OK) {
+		/* (asked again next time: the state is polled, so one line only) */
+		static int said;
+		if (!said)
+			ESP_LOGE(TAG, "the SD card's file system cannot be read (FatFs %d)", (int) fr);
+		said = 1;
+		return DM_FS_NONE;
+	}
+	dm_sd_fs = fs->fs_type == FS_EXFAT ? DM_FS_EXFAT :
+		fs->fs_type == FS_FAT32 ? DM_FS_FAT32 : DM_FS_FAT16;
+	return dm_sd_fs;
+}
+
+const char *diskmgr_fs_name(int fs)
+{
+	static const char *const names[] = { "", "FAT16", "FAT32", "exFAT" };
+	return names[fs >= 0 && fs <= DM_FS_EXFAT ? fs : 0];
+}
+
+int64_t diskmgr_max_image(void)
+{
+	int fs = diskmgr_sd_fs();
+	return fs == DM_FS_NONE ? 0 : fs == DM_FS_EXFAT ? DM_IMAGE_MAX : DM_FAT_FILE_MAX;
+}
+
+int diskmgr_size_err(int64_t size)
+{
+	int fs = diskmgr_sd_fs();
+	if (!dm_sd)
+		return DM_ERR_NOSD;
+	if (fs == DM_FS_NONE)
+		return DM_ERR_IO;       /* (not "the card is FAT32": we do not know) */
+	if (size > DM_IMAGE_MAX)
+		return DM_ERR_TOOBIG;
+	if (fs != DM_FS_EXFAT && size > DM_FAT_FILE_MAX)
+		return DM_ERR_FAT32CARD;
+	return DM_OK;
+}
+
+static int make_dir(const char *dir)
+{
+	struct stat st;
+	if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+		ESP_LOGE(TAG, "mkdir %s: %s", dir, strerror(errno));
+	if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode))
+		return 0;
+	ESP_LOGE(TAG, "%s is not there", dir);
+	return -1;
+}
+
+/* The card is mounted: our folders on it.  When they cannot be made the card
+   stays "ok" (it is readable, and must not be offered for formatting) with
+   diskmgr_sd_error() saying what is wrong. */
+static void sd_ready(void)
+{
+	int bad = make_dir(DM_DIR_FLOPPY);
+	bad |= make_dir(DM_DIR_HDD);
+	if (bad)
+		dm_sd_error = "The FLOPPY and HDD folders could not be made on the SD card "
+			      "(is it write-protected or damaged?)";
+	/* what a broken upload left behind */
+	unlink(DM_DIR_FLOPPY "/UPLOAD.TMP");
+	unlink(DM_DIR_HDD "/UPLOAD.TMP");
+	diskmgr_rescue_bak(DM_DIR_FLOPPY);
+	diskmgr_rescue_bak(DM_DIR_HDD);
+}
+
+/* UPLOAD.BAK is an image that stepped aside for the upload replacing it
+   (web.c).  One that is still there was never replaced (the power went, or
+   both renames failed), and may be the only copy: it gets a name the lists
+   show, RESCUE0.IMG to RESCUE9.IMG.  0: there is no UPLOAD.BAK (any more);
+   -1: there is one and it could not be renamed. */
+int diskmgr_rescue_bak(const char *dir)
+{
+	static char note[64 + DM_PATH_MAX];
+	char bak[DM_PATH_MAX], to[DM_PATH_MAX];
+	int64_t size;
+	snprintf(bak, sizeof(bak), "%s/UPLOAD.BAK", dir);
+	if (file_size(bak, &size) != 0)
+		return errno == ENOENT ? 0 : -1;
+	for (int i = 0; i < 10; i++) {
+		snprintf(to, sizeof(to), "%s/RESCUE%d.IMG", dir, i);
+		if (file_size(to, &size) == 0 || errno != ENOENT)
+			continue;
+		if (rename(bak, to) != 0)
+			break;
+		ESP_LOGW(TAG, "%s: an image an upload was replacing, now %s", bak, to);
+		snprintf(note, sizeof(note), "An upload that broke off left the image it was "
+			 "replacing as %s", to + strlen("/sdcard/"));
+		dm_sd_error = note;
+		return 0;
+	}
+	ESP_LOGE(TAG, "%s (an image an upload was replacing) could not be renamed", bak);
+	return -1;
+}
+
+/*
+ * A task for a long job (create, format).  Its stack comes from RTC RAM like
+ * the other tasks in no hurry: 8 KB of the main heap for minutes can starve
+ * the Ethernet and USB drivers.  No SD card buffer may be on that stack
+ * (CLAUDE.md, "Internal RAM").  *caps says how to delete it.
+ */
+static int job_task_start(TaskFunction_t fn, const char *name, void *arg, int *caps)
+{
+	*caps = 1;
+	if (xTaskCreatePinnedToCoreWithCaps(fn, name, 8192, arg, 4, NULL, 0,
+					    SLOW_TASK_STACK_CAPS) == pdPASS)
+		return 0;
+	*caps = 0;
+	ESP_LOGW(TAG, "%s: no slow RAM for the stack, trying the main heap", name);
+	return xTaskCreatePinnedToCore(fn, name, 8192, arg, 4, NULL, 0) == pdPASS ? 0 : -1;
+}
+
+static void job_task_end(int caps)
+{
+	if (caps)
+		vTaskDeleteWithCaps(NULL);
+	vTaskDelete(NULL);
+}
+
+static int format_task_caps;
+
+static void format_task(void *arg)
+{
+	const char *why = "";
+	int r = storage_sd_format((int) (intptr_t) arg == DM_FS_EXFAT, &why);
+	if (r >= 0) {
+		if (r == 1)
+			dm_sd_error = "The SD card could be read after all: it was not formatted";
+		sd_ready();
+		dm_sd_fs = 0;
+		dm_sd = 1;
+		dm_sd_state = DM_SD_OK;
+	} else {
+		dm_sd_error = why[0] ? why : "The SD card could not be formatted";
+		dm_sd_state = DM_SD_UNREADABLE;
+	}
+	ESP_LOGI(TAG, "format SD card: %s", r == 0 ? "done" : r == 1 ?
+		 "not needed, the card mounts" : "failed");
+	job_task_end(format_task_caps);
+}
+
+int diskmgr_sd_format(int fs)
+{
+	int err = DM_OK;
+	if (fs != DM_FS_EXFAT && fs != DM_FS_FAT32)
+		return DM_ERR_ARG;
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	if (dm_sd_state == DM_SD_NONE)
+		err = DM_ERR_NOSD;
+	else if (dm_sd_state == DM_SD_OK)
+		err = DM_ERR_SDREADABLE;
+	else if (dm_sd_state == DM_SD_FORMATTING)
+		err = DM_ERR_BUSY;
+	else
+		dm_sd_state = DM_SD_FORMATTING;
+	xSemaphoreGive(dm_lock);
+	if (err)
+		return err;
+	dm_sd_error = "";
+	if (job_task_start(format_task, "dm_format", (void *) (intptr_t) fs, &format_task_caps) != 0) {
+		dm_sd_error = "Out of memory";
+		dm_sd_state = DM_SD_UNREADABLE;
+		return DM_ERR_NOMEM;
+	}
+	return DM_OK;
+}
+
+int diskmgr_sd_space(uint64_t *total, uint64_t *free_bytes)
+{
+	/* the first call counts the free clusters (the whole FAT, on a FAT32
+	   card with no usable FSINFO; exFAT's bitmap); after that FatFs keeps
+	   count.  diskmgr_init() pays for it, through diskmgr_sd_fs(). */
+	if (!dm_sd)
+		return -1;
+	esp_err_t err = esp_vfs_fat_info("/sdcard", total, free_bytes);
+	if (err != ESP_OK)
+		ESP_LOGE(TAG, "the SD card's free space cannot be read: %s", esp_err_to_name(err));
+	return err == ESP_OK ? 0 : -1;
+}
+
+static int scan_dir(const char *dir, dm_image_t *out, int n, int max)
+{
+	DIR *d = opendir(dir);
+	if (!d) {
+		ESP_LOGW(TAG, "%s cannot be listed: %s", dir, strerror(errno));
+		return n;
+	}
+	struct dirent *e;
+	int builtin = strcmp(dir, DM_DIR_BUILTIN) == 0;
+	while (n < max && (e = readdir(d)) != NULL) {
+		size_t len = strlen(e->d_name);
+		if (len < 5 || len >= DM_NAME_MAX || strcasecmp(e->d_name + len - 4, ".img") != 0)
+			continue;   /* (UPLOAD.TMP, the ini file, ...) */
+		dm_image_t *im = &out[n];
+		memset(im, 0, sizeof(*im));
+		snprintf(im->path, sizeof(im->path), "%s/%.40s", dir, e->d_name);
+		if (file_size(im->path, &im->size) != 0)
+			continue;
+		strlcpy(im->name, e->d_name, sizeof(im->name));
+		diskmgr_path_to_id(im->path, im->id);
+		im->builtin = builtin;
+		im->kind = image_kind(im->path, im->size);
+		n++;
+	}
+	if (n >= max && readdir(d) != NULL)
+		ESP_LOGW(TAG, "more than %d images: the rest of %s is not listed", max, dir);
+	closedir(d);
+	return n;
+}
+
+int diskmgr_list(dm_image_t *out, int max)
+{
+	int n = scan_dir(DM_DIR_BUILTIN, out, 0, max);
+	if (dm_sd) {
+		n = scan_dir(DM_DIR_FLOPPY, out, n, max);
+		n = scan_dir(DM_DIR_HDD, out, n, max);
+	}
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	for (int i = 0; i < n; i++) {
+		out[i].in_use = in_use_locked(out[i].path);
+		out[i].busy = claimed_locked(out[i].path);
+	}
+	xSemaphoreGive(dm_lock);
+	return n;
+}
+
+/* ---- NVS ---- */
+
+static int nvs_save(int drive, const char *value /* NULL: forget */)
+{
+	nvs_handle_t h;
+	esp_err_t err = nvs_open("diskmgr", NVS_READWRITE, &h);
+	if (err == ESP_OK) {
+		if (value) {
+			err = nvs_set_str(h, nvs_keys[drive], value);
+		} else {
+			err = nvs_erase_key(h, nvs_keys[drive]);
+			if (err == ESP_ERR_NVS_NOT_FOUND)
+				err = ESP_OK;
+		}
+		if (err == ESP_OK)
+			err = nvs_commit(h);
+		nvs_close(h);
+	}
+	if (err != ESP_OK)
+		ESP_LOGE(TAG, "%c: the choice is not stored: %s", 'A' + drive, esp_err_to_name(err));
+	return err == ESP_OK ? 0 : -1;
+}
+
+static int nvs_load(int drive, char *value)
+{
+	nvs_handle_t h;
+	size_t len = DM_PATH_MAX;
+	if (nvs_open("diskmgr", NVS_READONLY, &h) != ESP_OK)
+		return -1;
+	esp_err_t err = nvs_get_str(h, nvs_keys[drive], value, &len);
+	nvs_close(h);
+	return err == ESP_OK ? 0 : -1;
+}
+
+/* ---- start-up ---- */
+
+void diskmgr_init(void)
+{
+	dm_lock = xSemaphoreCreateMutex();
+	dm_req_lock = xSemaphoreCreateMutex();
+	dm_req_done = xSemaphoreCreateBinary();
+
+	esp_err_t err = nvs_flash_init();
+	if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+		nvs_flash_erase();
+		err = nvs_flash_init();
+	}
+	if (err != ESP_OK)
+		ESP_LOGW(TAG, "NVS: %s (drive choices are not kept)", esp_err_to_name(err));
+
+	dm_sd = rawsd != NULL;
+	dm_sd_state = dm_sd ? DM_SD_OK : storage_sd_unreadable ? DM_SD_UNREADABLE : DM_SD_NONE;
+	if (dm_sd)
+		sd_ready();
+	imgfs_init();
+	ESP_LOGI(TAG, "SD card %s%s", dm_sd ? "present, " : storage_sd_unreadable ?
+		 "not readable (no FAT32 or exFAT file system)" : "absent",
+		 diskmgr_fs_name(diskmgr_sd_fs()));
+}
+
+static int usable(int drive, const char *path)
+{
+	int64_t size;
+	if (file_size(path, &size) != 0)
+		return 0;
+	if (drive < DM_C)
+		return diskmgr_floppy_size(size);
+	return size >= 512 * 1008 && size <= DM_IMAGE_MAX;
+}
+
+void diskmgr_boot_config(void *pcconfig)
+{
+	PCConfig *conf = pcconfig;
+	for (int i = 0; i < DM_NDRIVES; i++) {
+		const char **slot = i < DM_C ? &conf->fdd[i] : &conf->disks[i - DM_C];
+		const char *ini = *slot ? *slot : "";
+		char stored[DM_PATH_MAX];
+
+		if (i >= DM_C && ini[0] &&
+		    (conf->iscd[i - DM_C] || strcmp(ini, "/dev/mmcblk0") == 0)) {
+			/* a CD-ROM or the raw card from the ini file: left alone */
+			dm_fixed[i] = 1;
+			strlcpy(dm_cur[i], ini, DM_PATH_MAX);
+			continue;
+		}
+		strlcpy(dm_ini[i], ini, DM_PATH_MAX);
+		strlcpy(dm_cur[i], ini, DM_PATH_MAX);
+		if (nvs_load(i, stored) == 0) {
+			if (strcmp(stored, "-") == 0)
+				dm_cur[i][0] = 0;
+			else if (usable(i, stored))
+				strlcpy(dm_cur[i], stored, DM_PATH_MAX);
+			else
+				ESP_LOGW(TAG, "%c: stored image %s is missing, using the ini file's",
+					 'A' + i, stored);
+		}
+		if (dm_cur[i][0] && !usable(i, dm_cur[i])) {
+			/* (the emulator would stop on a missing file) */
+			ESP_LOGW(TAG, "%c: %s is missing or not an image, drive left empty",
+				 'A' + i, dm_cur[i]);
+			dm_cur[i][0] = 0;
+		}
+		*slot = dm_cur[i][0] ? dm_cur[i] : NULL;
+		ESP_LOGI(TAG, "%c: %s", 'A' + i, dm_cur[i][0] ? dm_cur[i] : "(empty)");
+	}
+}
+
+void diskmgr_start(void *pc, void *fb)
+{
+	dm_pc = pc;
+	dm_emu_task = xTaskGetCurrentTaskHandle();
+	/* the BIOS finds both floppy drives, empty or not */
+	emulink_floppy_drives(dm_pc->emulink, 3);
+	overlay_init(fb);
+}
+
+/* ---- changes, on the emulator's task ---- */
+
+static int check_attach(int drive, const char *path)
+{
+	int64_t size;
+	if (file_size(path, &size) != 0)
+		return DM_ERR_NOTFOUND;
+	if (image_kind(path, size) != (drive < DM_C ? DM_FLOPPY : DM_HD))
+		return DM_ERR_KIND;
+	if (drive < DM_C ? !diskmgr_floppy_size(size) : size < 512 * 1008)
+		return DM_ERR_KIND;
+	if (size > DM_IMAGE_MAX)
+		return DM_ERR_TOOBIG;
+	return DM_OK;
+}
+
+static int exec_set(int drive, const char *path, int save)
+{
+	int err = DM_OK;
+	if (path && !path[0])
+		path = NULL;
+	if (dm_fixed[drive])
+		return DM_ERR_FIXED;
+	if (path) {
+		err = check_attach(drive, path);
+		if (err)
+			return err;
+		imgfs_drop(path);   /* the web side's mount of it, if idle */
+	}
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	if (path) {
+		char u = in_use_locked(path);
+		if (u && u != 'a' + drive)
+			err = DM_ERR_INUSE;
+		else if (claimed_locked(path))
+			err = DM_ERR_BUSY;
+	}
+	if (!err && drive < DM_C) {
+		if (emulink_attach_floppy(dm_pc->emulink, drive, path) != 0 && path) {
+			err = DM_ERR_OPEN;   /* the drive is empty now */
+			path = NULL;
+		}
+		strlcpy(dm_cur[drive], path ? path : "", DM_PATH_MAX);
+	} else if (!err) {
+		if (pc_change_hd(dm_pc, drive - DM_C, path) != 0) {
+			err = DM_ERR_OPEN;   /* the drive is as it was */
+		} else {
+			strlcpy(dm_cur[drive], path ? path : "", DM_PATH_MAX);
+			dm_pc->reset_request = 1;
+		}
+	}
+	xSemaphoreGive(dm_lock);
+	if (!err || (drive < DM_C && err == DM_ERR_OPEN)) {
+		ESP_LOGI(TAG, "%c: %s", 'A' + drive, dm_cur[drive][0] ? dm_cur[drive] : "(empty)");
+		if (save && nvs_save(drive, dm_cur[drive][0] ? dm_cur[drive] : "-") != 0 && !err)
+			err = DM_ERR_NOTSAVED;
+	}
+	return err;
+}
+
+static int exec_defaults(void)
+{
+	int err = DM_OK, e;
+	for (int i = 0; i < DM_NDRIVES; i++) {
+		if (dm_fixed[i])
+			continue;
+		if (nvs_save(i, NULL) != 0 && !err)
+			err = DM_ERR_NOTSAVED;
+		const char *want = dm_ini[i][0] && usable(i, dm_ini[i]) ? dm_ini[i] : NULL;
+		if (strcasecmp(want ? want : "", dm_cur[i]) != 0) {
+			/* a drive holding the image another one wants gives it up first */
+			for (int j = 0; want && j < DM_NDRIVES; j++)
+				if (j != i && !dm_fixed[j] && strcasecmp(dm_cur[j], want) == 0)
+					if ((e = exec_set(j, NULL, 0)) != 0 && !err)
+						err = e;
+			if ((e = exec_set(i, want, 0)) != 0 && !err)
+				err = e;
+		}
+	}
+	dm_pc->reset_request = 1;
+	return err;   /* the first thing that went wrong; the rest was still done */
+}
+
+static int exec(int op, int drive, const char *path)
+{
+	switch (op) {
+	case REQ_SET:
+		return exec_set(drive, path, 1);
+	case REQ_RESET:
+		dm_pc->reset_request = 1;
+		return DM_OK;
+	case REQ_DEFAULTS:
+		return exec_defaults();
+	}
+	return DM_ERR_ARG;
+}
+
+void diskmgr_serve(void)
+{
+	if (!(diskmgr_pending & PEND_REQUEST))
+		return;
+	dm_req.result = exec(dm_req.op, dm_req.drive, dm_req.path);
+	__atomic_and_fetch(&diskmgr_pending, ~PEND_REQUEST, __ATOMIC_SEQ_CST);
+	xSemaphoreGive(dm_req_done);
+}
+
+void diskmgr_poll(void)
+{
+	diskmgr_serve();
+	if (diskmgr_pending & PEND_OVERLAY) {
+		overlay_run(dm_pc);
+		__atomic_and_fetch(&diskmgr_pending, ~PEND_OVERLAY, __ATOMIC_SEQ_CST);
+	}
+}
+
+/* overlay.c: the hot key was pressed */
+void diskmgr_request_overlay(void)
+{
+	__atomic_or_fetch(&diskmgr_pending, PEND_OVERLAY, __ATOMIC_SEQ_CST);
+}
+
+static int request(int op, int drive, const char *path)
+{
+	if (!dm_pc)
+		return DM_ERR_TIMEOUT;
+	if (xTaskGetCurrentTaskHandle() == dm_emu_task)
+		return exec(op, drive, path);   /* the overlay */
+	xSemaphoreTake(dm_req_lock, portMAX_DELAY);
+	xSemaphoreTake(dm_req_done, 0);
+	dm_req.op = op;
+	dm_req.drive = drive;
+	strlcpy(dm_req.path, path ? path : "", DM_PATH_MAX);
+	__atomic_or_fetch(&diskmgr_pending, PEND_REQUEST, __ATOMIC_SEQ_CST);
+	int ret = DM_ERR_TIMEOUT;
+	if (xSemaphoreTake(dm_req_done, pdMS_TO_TICKS(20000)) == pdTRUE)
+		ret = dm_req.result;
+	else
+		/* served late or never: either way no one waits for it */
+		__atomic_and_fetch(&diskmgr_pending, ~PEND_REQUEST, __ATOMIC_SEQ_CST);
+	xSemaphoreGive(dm_req_lock);
+	return ret;
+}
+
+int diskmgr_set(int drive, const char *path)
+{
+	if (drive < 0 || drive >= DM_NDRIVES)
+		return DM_ERR_ARG;
+	return request(REQ_SET, drive, path);
+}
+
+int diskmgr_reset(void)
+{
+	return request(REQ_RESET, 0, NULL);
+}
+
+int diskmgr_defaults(void)
+{
+	return request(REQ_DEFAULTS, 0, NULL);
+}
+
+/* ---- new hard disk images ---- */
+
+void diskmgr_job(dm_job_t *out)
+{
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	*out = dm_job;
+	xSemaphoreGive(dm_lock);
+}
+
+void diskmgr_job_progress(int64_t done)
+{
+	/* (64 bits are two stores on this CPU: a reader could see half) */
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	dm_job.done = done;
+	xSemaphoreGive(dm_lock);
+}
+
+static void job_end(const char *error)
+{
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	strlcpy(dm_job.error, error ? error : "", sizeof(dm_job.error));
+	if (!error)
+		dm_job.done = dm_job.total;
+	dm_job.active = 0;
+	dm_job.finished = 1;
+	xSemaphoreGive(dm_lock);
+}
+
+static int fil_write(void *ctx, uint32_t lba, const uint8_t *buf, uint32_t nsect)
+{
+	FIL *fp = ctx;
+	UINT bw;
+	if (f_lseek(fp, (FSIZE_t) lba * 512) != FR_OK)
+		return -1;
+	if (f_write(fp, buf, nsect * 512, &bw) != FR_OK || bw != nsect * 512)
+		return -1;
+	return 0;
+}
+
+/* formatting is the first half of the job, FreeDOS (if asked for) the second */
+static void format_progress(uint32_t done, uint32_t total)
+{
+	diskmgr_job_progress(dm_job.total / 2 * done / total);
+}
+
+struct create_args {
+	char path[DM_PATH_MAX];
+	uint32_t sectors;
+	int bootable;
+	int fat32;
+};
+
+#define MKFAT_WORK_SECTORS 64
+
+static int create_task_caps;
+
+static void create_task(void *arg)
+{
+	struct create_args *a = arg;
+	const char *error = NULL;
+	FIL *fp = heap_caps_calloc(1, sizeof(FIL), MALLOC_CAP_SPIRAM);   /* (zeroed: see web.c) */
+	uint8_t *work = heap_caps_malloc(MKFAT_WORK_SECTORS * 512, MALLOC_CAP_SPIRAM);
+	char ff_path[DM_PATH_MAX + 4];
+	FSIZE_t size = (FSIZE_t) a->sectors * 512;
+	uint32_t volume_id = (uint32_t) esp_log_timestamp() * 2654435761u ^ a->sectors;
+	int made = 0;
+	FRESULT fr = FR_OK;
+
+	if (!fp || !work) {
+		error = "Out of memory";
+	} else if (storage_ff_path(a->path, ff_path, sizeof(ff_path)) != 0) {
+		error = "The SD card is not there any more";
+	} else if ((fr = f_open(fp, ff_path, FA_CREATE_NEW | FA_WRITE | FA_READ)) != FR_OK) {
+		error = "The file could not be created";
+	} else {
+		made = 1;
+		/* The file gets its clusters without anything being written to them
+		   (ftruncate() would write gigabytes of zeros).  In one piece if the
+		   card has such a gap: a seek in the image then needs no look at the
+		   card's FAT.  Else wherever there is room. */
+		fr = f_expand(fp, size, 1);
+		if (fr != FR_OK) {
+			ESP_LOGI(TAG, "%s: not laid out in one piece (FatFs %d; no gap that "
+				 "big, most likely), taking it in several", a->path, fr);
+			fr = f_lseek(fp, size);
+		}
+		if (fr != FR_OK)
+			error = "Write error on the SD card";
+		else if (f_size(fp) != size)
+			error = "Not enough space on the SD card";
+		else if ((a->fat32 ? mkfat32(a->sectors, volume_id, fil_write, fp, work,
+					     MKFAT_WORK_SECTORS, format_progress) :
+			  mkfat16(a->sectors, volume_id, fil_write, fp)) != 0)
+			error = "Write error on the SD card";
+		FRESULT fc = f_close(fp);
+		if (fc != FR_OK && !error) {
+			fr = fc;
+			error = "Write error on the SD card";
+		}
+	}
+	diskmgr_job_progress(dm_job.total / 2);
+	/* our claim on the image is kept to the end: no one can put the half-made
+	   image in a drive, and dmsys works on it as IMGFS_OWNED */
+	if (!error && a->bootable)
+		error = dmsys_install(a->path);
+	if (error && made && unlink(a->path) != 0)
+		ESP_LOGE(TAG, "the unfinished %s could not be deleted: %s", a->path, strerror(errno));
+	diskmgr_release(a->path);
+	free(fp);
+	free(work);
+	if (error)
+		ESP_LOGE(TAG, "create %s: %s (FatFs %d)", a->path, error, fr);
+	else
+		ESP_LOGI(TAG, "create %s: done (%s)", a->path, a->fat32 ? "FAT32" : "FAT16");
+	job_end(error);
+	free(a);
+	job_task_end(create_task_caps);
+}
+
+int diskmgr_hd_size_ok(int size_mb)
+{
+	for (int i = 0; diskmgr_hd_sizes_mb[i]; i++)
+		if (diskmgr_hd_sizes_mb[i] == size_mb)
+			return 1;
+	return 0;
+}
+
+int diskmgr_create_hd(const char *name, int size_mb, int bootable)
+{
+	struct create_args *a;
+	int64_t sz;
+	uint64_t total, free_bytes;
+
+	if (!dm_sd)
+		return DM_ERR_NOSD;
+	if (!diskmgr_image_name_ok(name))
+		return DM_ERR_NAME;
+	/* (the menus offer diskmgr_hd_sizes_mb; the serial console may ask for
+	   any size in between) */
+	if (size_mb < diskmgr_hd_sizes_mb[0] || size_mb > 32768)
+		return DM_ERR_ARG;
+	/* (by the size asked for, as the menus say it: "4 GB and more need
+	   exFAT", though whole cylinders make that image 16 KB less than 4 GB) */
+	int err = diskmgr_size_err((int64_t) size_mb * 1024 * 1024);
+	if (err)
+		return err;
+	a = calloc(1, sizeof(*a));
+	if (!a)
+		return DM_ERR_NOMEM;
+	snprintf(a->path, sizeof(a->path), "%s/%s", DM_DIR_HDD, name);
+	/* whole cylinders of 16 heads x 63 sectors, what the emulated drive reports */
+	a->sectors = (uint32_t) ((int64_t) size_mb * 1024 * 1024 / 512 / 1008) * 1008;
+	a->bootable = bootable;
+	a->fat32 = size_mb > MKFAT16_MAX_MB;
+	if (file_size(a->path, &sz) == 0) {
+		free(a);
+		return DM_ERR_EXISTS;
+	}
+	if (diskmgr_sd_space(&total, &free_bytes) != 0) {
+		free(a);
+		return DM_ERR_IO;
+	}
+	if (free_bytes < (uint64_t) a->sectors * 512 + 1024 * 1024) {
+		free(a);
+		return DM_ERR_NOSPACE;
+	}
+	xSemaphoreTake(dm_lock, portMAX_DELAY);
+	if (dm_job.active) {
+		xSemaphoreGive(dm_lock);
+		free(a);
+		return DM_ERR_BUSY;
+	}
+	memset(&dm_job, 0, sizeof(dm_job));
+	dm_job.active = 1;
+	strlcpy(dm_job.name, name, sizeof(dm_job.name));
+	dm_job.total = (int64_t) a->sectors * 512;
+	xSemaphoreGive(dm_lock);
+	err = diskmgr_acquire(a->path);
+	if (!err && job_task_start(create_task, "dm_create", a, &create_task_caps) != 0) {
+		diskmgr_release(a->path);
+		err = DM_ERR_NOMEM;
+	}
+	if (err) {
+		job_end(diskmgr_strerror(err));
+		free(a);
+	}
+	return err;
+}
+#endif /* USE_DISKMGR */

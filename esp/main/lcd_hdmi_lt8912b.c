@@ -82,6 +82,10 @@ static bool slice_seen_valid[FB_SLICES];
 uint32_t hdmi_stat_slices, hdmi_stat_drawn, hdmi_stat_us, hdmi_stat_step_us;
 
 void pc_vga_step(void *o);
+#ifdef USE_DISKMGR
+void overlay_vga_lock(void);
+void overlay_vga_unlock(void);
+#endif
 
 /*
  * 64-bit hash of a slice.  Every step is a bijection of h for a given word,
@@ -407,9 +411,16 @@ void vga_task(void *arg)
 			    portMAX_DELAY);
 
 	while (1) {
+#ifdef USE_DISKMGR
+		/* not while the disk menu draws on the picture */
+		overlay_vga_lock();
+#endif
 		int64_t t0 = esp_timer_get_time();
 		pc_vga_step(globals.pc);
 		hdmi_stat_step_us += esp_timer_get_time() - t0;
+#ifdef USE_DISKMGR
+		overlay_vga_unlock();
+#endif
 		vTaskDelay(10 / portTICK_PERIOD_MS);
 	}
 }

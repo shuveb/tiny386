@@ -1,10 +1,11 @@
 # ESP-IDF Partition Table
-# Olimex ESP32-P4-PC: no vmlinux.bin partition, its 4M goes to storage.
+# Olimex ESP32-P4-PC: no vmlinux.bin partition; the app has 3840K (web UI,
+# Ethernet) and storage the 12M after it.
 # Name, Type, SubType, Offset, Size, Flags
 nvs,data,nvs,0x9000,24K,
 phy_init,data,phy,0xf000,4K,
-factory,app,factory,0x10000,1792K,
-bios.bin,data,undefined,0x1d0000,128K,
-vgabios.bin,data,undefined,0x1f0000,60K,
-linuxstart.bin,data,undefined,0x1ff000,4K,
-storage,data,fat,0x200000,14M,
+factory,app,factory,0x10000,3840K,
+bios.bin,data,undefined,0x3d0000,128K,
+vgabios.bin,data,undefined,0x3f0000,60K,
+linuxstart.bin,data,undefined,0x3ff000,4K,
+storage,data,fat,0x400000,12M,

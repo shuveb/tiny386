@@ -1,0 +1,717 @@
+// In-memory mock of the disk manager API (see ../API.md). No dependencies.
+// Used by the Vite dev server (vite.config.ts) and by mock/server.mjs.
+//
+// Extra endpoint for testing, not part of the firmware:
+//   GET /mock/set?sd=0|1&unreadable=0|1&formatfail=0|1&paused=0|1&free=<bytes>&busy=<image id>&idle=<image id>
+//                &slow=0|1&jobfail=0|1&jobms=<ms>&fs=exfat|fat32|fat16|unknown&sderror=<text>
+//                &partfail=<n>&reset=1
+// It answers with the current mock settings.
+//
+// Images have a size and a file tree but no content: an upload is counted, hashed
+// (SHA-256 of the bytes in the order they came, in `last` of the settings) and thrown
+// away, so an image of many GB costs no memory.
+
+import { createHash } from "node:crypto";
+
+const NAME_CHARS = "A-Z0-9_\\-~!#$%&()@^{}'";
+const NAME_RE = new RegExp(`^[${NAME_CHARS}]{1,8}(\\.[${NAME_CHARS}]{1,3})?$`);
+// The floppy formats of misc.c (fmt[]): sectors per track, tracks, heads. 160 KB to 3.84 MB.
+const FLOPPY_SIZES = new Set(
+  [
+    [18, 80, 2], [20, 80, 2], [21, 80, 2], [21, 82, 2], [21, 83, 2], [22, 80, 2], [23, 80, 2], [24, 80, 2],
+    [36, 80, 2], [39, 80, 2], [40, 80, 2], [44, 80, 2], [48, 80, 2],
+    [9, 80, 2], [10, 80, 2], [10, 82, 2], [10, 83, 2], [13, 80, 2], [14, 80, 2],
+    [15, 80, 2], [18, 82, 2], [18, 83, 2], [11, 80, 2],
+    [9, 40, 2], [9, 40, 1], [10, 41, 2], [10, 42, 2], [8, 40, 2], [8, 40, 1],
+  ].map(([sec, tracks, heads]) => sec * tracks * heads * 512),
+);
+const HD_SIZES_MB = [32, 64, 128, 256, 504, 1024, 2048, 4096, 8192, 16384, 32768];
+const KEEP_DATA_MAX = 4 * 1024 * 1024; // uploaded file content kept up to this size
+const MB = 1024 * 1024;
+
+let S; // all mock state, see reset()
+
+function pad(n) {
+  return String(n).padStart(2, "0");
+}
+function now() {
+  const d = new Date(Date.now() + S.clockOffset);
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  );
+}
+
+const dir = (name, children = [], mtime = "2026-12-03T09:11:00") => ({
+  name, dir: true, size: 0, mtime, children,
+});
+const file = (name, size, mtime = "2026-12-03T09:11:00", data = null) => ({
+  name, dir: false, size, mtime, data,
+});
+
+function freedosFiles() {
+  return [
+    file("KERNEL.SYS", 46485, "2025-04-02T12:00:00"),
+    file("COMMAND.COM", 87772, "2025-04-02T12:00:00"),
+    file("FDCONFIG.SYS", 412, "2026-12-01T18:30:00", Buffer.from("DEVICE=\\FREEDOS\\HIMEMX.EXE\r\nDOS=HIGH\r\nFILES=40\r\n")),
+    file("FDAUTO.BAT", 301, "2026-12-01T18:30:00", Buffer.from("@ECHO OFF\r\nPATH A:\\FREEDOS\r\nCTMOUSE\r\n")),
+    dir("FREEDOS", [
+      file("HIMEMX.EXE", 6877, "2025-04-02T12:00:00"),
+      file("CTMOUSE.EXE", 20538, "2025-04-02T12:00:00"),
+      file("EDIT.EXE", 68166, "2025-04-02T12:00:00"),
+      file("MEM.EXE", 30494, "2025-04-02T12:00:00"),
+    ]),
+  ];
+}
+
+function image(dirName, name, kind, size, root) {
+  return {
+    // (the board spells every id in upper case, also for the built-in images)
+    id: `${dirName}/${name.toUpperCase()}`, name, dir: dirName, kind, size,
+    builtin: dirName === "builtin", busy: 0, root,
+  };
+}
+
+function reset() {
+  const images = new Map();
+  const add = (im) => images.set(im.id, im);
+  add(image("builtin", "freedos.img", "floppy", 1474560, dir("", freedosFiles())));
+  add(image("builtin", "hd.img", "hd", 12386304, dir("", [
+    dir("DOSBENCH", [
+      file("BENCH.BAT", 2210),
+      dir("DOOM", [file("DOOM.EXE", 715493), file("DOOM1.WAD", 4196020)]),
+      dir("3DBENCH", [file("3DBENCH.EXE", 86312)]),
+    ]),
+    dir("TOPBENCH", [file("TOPBENCH.EXE", 104857), file("DATABASE.INI", 189440)]),
+    dir("GAMES", [
+      file("README.TXT", 689, "2026-12-03T09:11:00", Buffer.from("Games on this disk\r\n\r\nDAVE\\DAVE.EXE   Dangerous Dave\r\n")),
+      dir("DAVE", [file("DAVE.EXE", 172848)]),
+      dir("KEEN", [file("KEEN1.EXE", 99974), file("EGAHEAD.CK1", 15568)]),
+    ]),
+  ])));
+  add(image("floppy", "DOS622.IMG", "floppy", 1474560, dir("", [
+    file("IO.SYS", 40774, "1994-05-31T06:22:00"),
+    file("MSDOS.SYS", 38138, "1994-05-31T06:22:00"),
+    file("COMMAND.COM", 54645, "1994-05-31T06:22:00"),
+  ])));
+  add(image("floppy", "UTILS.IMG", "floppy", 737280, dir("", [
+    file("README.TXT", 1200, "2026-11-20T10:00:00", Buffer.from("Utilities floppy\r\n")),
+    dir("NC", [file("NC.EXE", 3250), file("NCMAIN.EXE", 182000)]),
+    dir("EMPTY", []),
+  ])));
+  add(image("floppy", "NOFS.IMG", "floppy", 1474560, null)); // no FAT file system
+  add(image("hdd", "GAMES.IMG", "hd", 528482304, dir("", [
+    dir("GAMES", [
+      dir("KEEN", [file("KEEN4E.EXE", 263488), file("GAMEMAPS.CK4", 53418)]),
+      dir("DOOM", [file("DOOM.EXE", 715493), file("DOOM1.WAD", 4196020)]),
+      file("README.TXT", 689, "2026-12-03T09:11:00", Buffer.from("Games\r\n")),
+    ]),
+    file("AUTOEXEC.BAT", 120, "2026-11-28T21:05:00", Buffer.from("@ECHO OFF\r\nPROMPT $P$G\r\n")),
+    file("CONFIG.SYS", 88, "2026-11-28T21:05:00", Buffer.from("FILES=40\r\nBUFFERS=20\r\n")),
+  ])));
+  add(image("hdd", "WORK.IMG", "hd", 67108864, dir("", [dir("TP7", [file("TURBO.EXE", 402698)]), dir("SRC", [])])));
+  add(image("hdd", "WIN31.IMG", "hd", 134217728, dir("", [dir("WINDOWS", [file("WIN.COM", 44170), dir("SYSTEM", [file("KRNL386.EXE", 76400)])])])));
+
+  S = {
+    images,
+    drives: { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null },
+    sd: true,
+    sdState: "ok",      // none | ok | unreadable | formatting (S.sd is true only with "ok")
+    sdError: null,
+    sdFs: "exfat",      // exfat | fat32 | fat16, or null: mounted, but the board could not read which
+    sdNote: null,       // sd.error with state "ok": a note about a card that is mounted
+    upload: null,       // an upload in parts, between two parts: { id, total, received, parts, hash }
+    receiving: null,    // id of the image a request is bringing right now
+    partFail: 0,        // part of that number (1 = the first) fails with a 500 after it arrived
+    last: null,         // the last image upload that finished: { id, size, sha256 }
+    formatFail: false,
+    sdTotal: 31902400512,
+    sdFreeOverride: null,
+    paused: false,
+    slow: false,
+    jobFail: false,
+    jobMs: 5000,
+    job: null,
+    jobTimer: S?.jobTimer ?? null,
+    clockOffset: 0,
+    resets: 0,
+  };
+  if (S.jobTimer) clearInterval(S.jobTimer);
+  S.jobTimer = null;
+}
+reset();
+
+const DEFAULT_DRIVES = { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null };
+/** What the board takes as a hard disk image upload (web.c, image_put). */
+const HD_MIN = 4 * 1008 * 512;
+/** sd.max_image: where the drive's 28-bit sector numbers end, or the largest FAT file. */
+const MAX_IMAGE_EXFAT = (2 ** 28 - 1) * 512;
+const MAX_IMAGE_FAT = 4 * 1024 * MB - 512;
+/** One request carries at most 4 GB less one byte. */
+const REQUEST_MAX = 4 * 1024 * MB - 1;
+const NEEDS_EXFAT = "Images of 4 GB and more need an SD card formatted exFAT";
+const maxImage = () => (!S.sd || !S.sdFs ? 0 : S.sdFs === "exfat" ? MAX_IMAGE_EXFAT : MAX_IMAGE_FAT);
+/** Why an image of `size` bytes cannot be on this card: [status, text], or null
+ *  (diskmgr_size_err). A card whose file system is not known answers 500. */
+function sizeError(size) {
+  if (!S.sdFs) return [500, "Read or write error"];
+  if (size > MAX_IMAGE_EXFAT) return [413, "The image is too big for the emulated drive (128 GB at most)"];
+  if (S.sdFs !== "exfat" && size > MAX_IMAGE_FAT) return [413, NEEDS_EXFAT];
+  return null;
+}
+const EXISTS = "An image of that name exists";
+const IMAGE_NAME_ERROR = "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
+const imageNameOk = (name) => NAME_RE.test(name) && name.endsWith(".IMG");
+/** Built-in images are found whatever the case; names on the card are upper-case only. */
+const imageKey = (id) => (id.startsWith("builtin/") ? id.toUpperCase().replace(/^BUILTIN/, "builtin") : id);
+
+// ---- helpers ---------------------------------------------------------------
+
+function visible(im) {
+  return im.builtin || S.sd;
+}
+function inUse(id) {
+  for (const l of "abcd") if (S.drives[l] === id) return l;
+  return null;
+}
+function sdFree() {
+  if (S.sdFreeOverride != null) return S.sdFreeOverride;
+  let used = 1200 * MB;
+  for (const im of S.images.values()) if (!im.builtin) used += im.size;
+  return Math.max(0, S.sdTotal - used);
+}
+function treeUsed(node) {
+  if (!node.dir) return Math.ceil(node.size / 4096) * 4096;
+  let n = 0;
+  for (const c of node.children) n += treeUsed(c);
+  return n;
+}
+function fsTotal(im) {
+  return Math.floor(im.size * 0.985);
+}
+function fsFree(im) {
+  return Math.max(0, fsTotal(im) - treeUsed(im.root));
+}
+function lookup(root, path) {
+  let node = root;
+  for (const part of path.split("/").filter(Boolean)) {
+    if (!node.dir) return null;
+    node = node.children.find((c) => c.name === part);
+    if (!node) return null;
+  }
+  return node;
+}
+function splitPath(path) {
+  const parts = path.split("/").filter(Boolean);
+  const name = parts.pop() ?? "";
+  return { parent: "/" + parts.join("/"), name };
+}
+
+function send(res, status, body, headers = {}) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(text),
+    "Cache-Control": "no-store",
+    ...headers,
+  });
+  res.end(text);
+}
+/** code: a word a program can tell the error by ("exists"), as the board sends it. */
+const fail = (res, status, error, code) => send(res, status, code ? { error, code } : { error });
+const ok = (res, status = 200) => send(res, status, { ok: true });
+
+/** Read the whole request body. Keeps the bytes only up to `keep`; `hash` gets them all. */
+function consume(req, keep = 0, hash = null) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      hash?.update(c);
+      if (size <= keep) chunks.push(c);
+      if (S.slow) {
+        req.pause();
+        setTimeout(() => req.resume(), 25);
+      }
+    });
+    req.on("end", () => resolve({ size, data: size <= keep ? Buffer.concat(chunks) : null }));
+    req.on("error", reject);
+    req.on("aborted", () => reject(new Error("aborted")));
+  });
+}
+/** Answer an error to a request with a body: drain it first so the client sees the answer. */
+async function failBody(req, res, status, error, code) {
+  try {
+    await consume(req);
+  } catch {
+    return;
+  }
+  fail(res, status, error, code);
+}
+async function readJson(req) {
+  const { data } = await consume(req, 65536);
+  try {
+    const v = JSON.parse((data ?? Buffer.alloc(0)).toString("utf8"));
+    return v && typeof v === "object" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function stateJson() {
+  const drives = {};
+  for (const l of "abcd") {
+    const im = S.drives[l] ? S.images.get(S.drives[l]) : null;
+    drives[l] = im
+      ? {
+          image: im.id,
+          path: im.builtin ? `/spiflash/${im.name}` : `/sdcard/${im.dir === "hdd" ? "HDD" : "FLOPPY"}/${im.name}`,
+          fixed: false,
+        }
+      : { image: null, path: null, fixed: false };
+  }
+  const images = [...S.images.values()].filter(visible).map((im) => ({
+    id: im.id, name: im.name, dir: im.dir, kind: im.kind, size: im.size,
+    builtin: im.builtin, in_use: inUse(im.id), busy: im.busy > 0,
+  }));
+  return {
+    drives,
+    images,
+    sd: S.sd
+      ? { present: true, state: "ok", error: S.sdNote, fs: S.sdFs, max_image: maxImage(), total: S.sdTotal, free: sdFree() }
+      : { present: false, state: S.sdState, error: S.sdError, fs: null, max_image: 0, total: 0, free: 0 },
+    hd_sizes_mb: HD_SIZES_MB,
+    job: S.job,
+    net: { ip: "192.168.1.37", hostname: "tiny386" },
+    paused: S.paused,
+  };
+}
+
+function sendZeros(res, size, name) {
+  res.writeHead(200, {
+    "Content-Type": "application/octet-stream",
+    "Content-Length": size,
+    "Content-Disposition": `attachment; filename="${name}"`,
+  });
+  const chunk = Buffer.alloc(65536);
+  let left = size;
+  const pump = () => {
+    while (left > 0) {
+      const n = Math.min(left, chunk.length);
+      left -= n;
+      if (!res.write(n === chunk.length ? chunk : chunk.subarray(0, n))) {
+        res.once("drain", pump);
+        return;
+      }
+    }
+    res.end();
+  };
+  res.on("close", () => (left = 0));
+  pump();
+}
+
+// ---- endpoints -------------------------------------------------------------
+
+async function drivePut(req, res, letter) {
+  const body = await readJson(req);
+  if (!body || !("image" in body)) return fail(res, 400, "Bad request: image is missing");
+  const kind = letter === "a" || letter === "b" ? "floppy" : "hd";
+  if (body.image === null) {
+    S.drives[letter] = null;
+  } else {
+    const im = S.images.get(imageKey(String(body.image)));
+    if (!im || !visible(im)) return fail(res, 404, `No image ${body.image}`);
+    if (im.kind !== kind)
+      return fail(res, 400, `${im.name} is not a ${kind === "hd" ? "hard disk" : "floppy"} image`);
+    if (im.busy > 0) return fail(res, 409, `${im.name} is busy`);
+    const used = inUse(im.id);
+    if (used && used !== letter) return fail(res, 409, `${im.name} is already in drive ${used.toUpperCase()}:`);
+    S.drives[letter] = im.id;
+  }
+  if (kind === "hd") S.resets++;
+  ok(res);
+}
+
+async function imageCreate(req, res) {
+  const body = await readJson(req);
+  if (!body) return fail(res, 400, "Bad request");
+  const name = String(body.name ?? "");
+  if (!imageNameOk(name)) return fail(res, 400, IMAGE_NAME_ERROR);
+  if (!HD_SIZES_MB.includes(body.size_mb)) return fail(res, 400, "Unsupported size");
+  if (body.kind !== "empty" && body.kind !== "freedos") return fail(res, 400, "Unknown kind");
+  if (!S.sd) return fail(res, 400, "No SD card");
+  const total = body.size_mb * MB;
+  const sizeErr = sizeError(total);
+  if (sizeErr) return fail(res, ...sizeErr);
+  if (S.images.has(`hdd/${name}`)) return fail(res, 409, EXISTS, "exists");
+  if (total + MB > sdFree()) return fail(res, 507, "Not enough space on the SD card");
+  if (S.job && !S.job.finished) return fail(res, 409, "The image is busy");
+
+  const job = { kind: "create", name, done: 0, total, error: null, finished: false };
+  S.job = job;
+  const failAt = S.jobFail ? 0.5 : 2;
+  const step = 200;
+  if (S.jobTimer) clearInterval(S.jobTimer);
+  S.jobTimer = setInterval(() => {
+    job.done = Math.min(total, job.done + Math.ceil((total * step) / S.jobMs));
+    if (job.done / total >= failAt) {
+      job.error = "SD card write error";
+      job.finished = true;
+    } else if (job.done >= total) {
+      job.finished = true;
+      const root = dir("", body.kind === "freedos" ? freedosFiles() : []);
+      S.images.set(`hdd/${name}`, image("hdd", name, "hd", total, root));
+    }
+    if (job.finished) {
+      clearInterval(S.jobTimer);
+      S.jobTimer = null;
+    }
+  }, step);
+  S.jobTimer.unref?.();
+  send(res, 202, { ok: true });
+}
+
+// As image_put() in web.c, check for check. The board serves one request at a time;
+// here two can overlap, and the second image upload is refused as busy.
+async function imagePut(req, res, d, name, query) {
+  if (d !== "floppy" && d !== "hdd") return failBody(req, res, 400, "Images can only be uploaded to floppy or hdd");
+  if (!S.sd) return failBody(req, res, 400, "No SD card");
+  if (!imageNameOk(name)) return failBody(req, res, 400, IMAGE_NAME_ERROR);
+  const len = req.headers["content-length"];
+  if (len == null) return failBody(req, res, 400, "Content-Length is required");
+  const bodySize = Number(len);
+  if (bodySize > REQUEST_MAX) return failBody(req, res, 413, "Request too big");
+  // In parts: ?offset=N&total=T. The rules are about T, the size of the whole image.
+  const parts = query.has("total");
+  if (parts !== query.has("offset")) return failBody(req, res, 400, "An upload in parts needs offset and total");
+  const offset = parts ? Number(query.get("offset")) : 0;
+  const size = parts ? Number(query.get("total")) : bodySize;
+  if (parts && (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size <= 0 ||
+                bodySize === 0 || offset + bodySize > size))
+    return failBody(req, res, 400, "This part does not fit in the upload");
+  if (size === 0) return failBody(req, res, 400, "Empty upload (Content-Length is needed)");
+  if (d === "floppy" && !FLOPPY_SIZES.has(size))
+    return failBody(req, res, 400, `${size} bytes is not a standard floppy size`);
+  if (d === "hdd" && (size < HD_MIN || size % 512))
+    return failBody(req, res, 400, "Not the size of a hard disk image");
+  const sizeErr = sizeError(size);
+  if (sizeErr) return failBody(req, res, ...sizeErr);
+  const id = `${d}/${name}`;
+  const old = S.images.get(id);
+  if (old && query.get("overwrite") !== "1") return failBody(req, res, 409, EXISTS, "exists");
+
+  let up;
+  if (offset === 0) {
+    // Any upload that starts at 0, whole or in parts, drops an unfinished one in parts.
+    S.upload = null;
+    // room for it and 1 MB, while the image it replaces is still on the card
+    if (size + MB > sdFree()) return failBody(req, res, 507, "Not enough space on the SD card");
+    up = { id, total: size, received: 0, parts: 0, hash: createHash("sha256") };
+  } else if (!S.upload || S.upload.id !== id || S.upload.total !== size || S.upload.received !== offset) {
+    // (what is there of another upload stays: this request may be the stray one)
+    return failBody(req, res, 409, "This part does not continue the upload in progress: start again from the beginning");
+  } else up = S.upload;
+  // From here the part is accepted. There is no upload in progress until it is in:
+  // one that fails now (in a drive, busy, connection lost, write error) drops it.
+  S.upload = null;
+  const l = inUse(id);
+  if (l) return failBody(req, res, 409, "The image is attached to a drive");
+  if ((old && old.busy > 0) || S.receiving) return failBody(req, res, 409, "The image is busy");
+
+  // Until the last byte is in, the bytes are in a file of their own: the image is not
+  // listed, or the one it replaces is still there, busy while a request brings bytes.
+  S.receiving = id;
+  if (old) old.busy++;
+  let got;
+  try {
+    got = await consume(req, 0, up.hash);
+  } catch {
+    got = null; // connection lost: no answer
+  }
+  if (old) old.busy--;
+  S.receiving = null;
+  if (!got) return;
+  if (got.size !== bodySize) return fail(res, 400, "Upload was cut short");
+  up.parts++;
+  if (S.partFail === up.parts) return fail(res, 500, "Read or write error");
+  up.received += bodySize;
+  if (up.received < size) {
+    S.upload = up; // more parts to come
+    return send(res, 200, { ok: true, received: up.received });
+  }
+  S.images.set(id, image(d, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
+  S.last = { id, size, sha256: up.hash.digest("hex") };
+  send(res, 200, { ok: true });
+}
+
+function imageGet(res, im) {
+  im.busy++;
+  res.on("close", () => im.busy--);
+  sendZeros(res, im.size, im.name);
+}
+
+function imageDelete(res, im) {
+  if (im.builtin) return fail(res, 400, "Built-in images cannot be deleted");
+  const l = inUse(im.id);
+  if (l) return fail(res, 409, `${im.name} is attached to drive ${l.toUpperCase()}:`);
+  if (im.busy > 0) return fail(res, 409, `${im.name} is busy`);
+  S.images.delete(im.id);
+  ok(res);
+}
+
+/** Common checks for the file endpoints; answers and returns null on failure. */
+function fsImage(res, im, write) {
+  const l = inUse(im.id);
+  if (l) return fail(res, 409, `${im.name} is attached to drive ${l.toUpperCase()}:`), null;
+  if (!im.root) return fail(res, 400, `${im.name} holds no FAT file system`), null;
+  if (write && im.builtin) return fail(res, 400, "Built-in images are read-only"), null;
+  return im;
+}
+
+async function fsEndpoint(req, res, what, im, query) {
+  const path = query.get("path") ?? "/";
+  const method = req.method;
+  const hasBody = method === "PUT";
+  const bad = async (status, error) => (hasBody ? failBody(req, res, status, error) : fail(res, status, error));
+  if (!path.startsWith("/")) return bad(400, "path must start with /");
+
+  if (what === "fs" && method === "GET") {
+    if (!fsImage(res, im, false)) return;
+    const node = lookup(im.root, path);
+    if (!node || !node.dir) return fail(res, 404, `No folder ${path}`);
+    return send(res, 200, {
+      path: "/" + path.split("/").filter(Boolean).join("/"),
+      readonly: im.builtin,
+      free: fsFree(im),
+      total: fsTotal(im),
+      truncated: false,
+      entries: node.children.map(({ name, dir: d, size, mtime }) => ({ name, dir: d, size, mtime })),
+    });
+  }
+
+  if (what === "mkdir" && method === "POST") {
+    if (!fsImage(res, im, true)) return;
+    const { parent, name } = splitPath(path);
+    const p = lookup(im.root, parent);
+    if (!p || !p.dir) return fail(res, 404, `No folder ${parent}`);
+    if (!NAME_RE.test(name)) return fail(res, 400, `"${name}" is not a valid 8.3 name`);
+    // (the board's FatFs answer: a 409 without a code)
+    if (p.children.some((c) => c.name === name)) return fail(res, 409, "The name is already taken");
+    if (fsFree(im) < 4096) return fail(res, 507, "The image is full");
+    p.children.push(dir(name, [], now()));
+    return ok(res);
+  }
+
+  if (what !== "file") return bad(404, "Not found");
+
+  if (method === "GET") {
+    if (!fsImage(res, im, false)) return;
+    const node = lookup(im.root, path);
+    if (!node || node.dir) return fail(res, 404, `No file ${path}`);
+    if (node.data) {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": node.data.length,
+        "Content-Disposition": `attachment; filename="${node.name}"`,
+      });
+      return res.end(node.data);
+    }
+    return sendZeros(res, node.size, node.name);
+  }
+
+  if (method === "PUT") {
+    const l = inUse(im.id);
+    if (l) return bad(409, `${im.name} is attached to drive ${l.toUpperCase()}:`);
+    if (!im.root) return bad(400, `${im.name} holds no FAT file system`);
+    if (im.builtin) return bad(400, "Built-in images are read-only");
+    const { parent, name } = splitPath(path);
+    const p = lookup(im.root, parent);
+    if (!p || !p.dir) return bad(404, `No folder ${parent}`);
+    if (!NAME_RE.test(name)) return bad(400, `"${name}" is not a valid 8.3 name`);
+    const old = p.children.find((c) => c.name === name);
+    if (old?.dir) return bad(409, `${name} is a folder`);
+    const size = Number(req.headers["content-length"] ?? NaN);
+    const room = fsFree(im) + (old ? treeUsed(old) : 0);
+    if (Number.isFinite(size) && size > room) return bad(507, "The image is full");
+    im.busy++;
+    let got;
+    try {
+      got = await consume(req, KEEP_DATA_MAX);
+    } catch {
+      im.busy--;
+      return;
+    }
+    im.busy--;
+    if (got.size > room) return fail(res, 507, "The image is full");
+    const node = file(name, got.size, now(), got.data);
+    if (old) p.children[p.children.indexOf(old)] = node;
+    else p.children.push(node);
+    return send(res, 200, { ok: true, size: got.size });
+  }
+
+  if (method === "DELETE") {
+    if (!fsImage(res, im, true)) return;
+    const { parent, name } = splitPath(path);
+    const p = lookup(im.root, parent);
+    const node = p && p.dir ? p.children.find((c) => c.name === name) : null;
+    if (!node) return fail(res, 404, `No file ${path}`);
+    if (node.dir && node.children.length > 0 && query.get("recursive") !== "1")
+      return fail(res, 409, `Folder ${name} is not empty`);
+    p.children.splice(p.children.indexOf(node), 1);
+    return ok(res);
+  }
+
+  return bad(400, "Bad request");
+}
+
+function mockSet(res, q) {
+  const flag = (k) => (q.has(k) ? q.get(k) !== "0" : null);
+  if (q.get("reset") === "1") reset();
+  const sd = flag("sd");
+  if (flag("formatfail") !== null) S.formatFail = flag("formatfail");
+  if (flag("unreadable") !== null) {
+    // an unformatted card: nothing on it is visible
+    S.sd = !flag("unreadable");
+    S.sdState = S.sd ? "ok" : "unreadable";
+    S.sdError = null;
+    if (!S.sd) {
+      for (const [id, im] of S.images) if (!im.builtin) S.images.delete(id);
+      for (const l of "abcd") if (S.drives[l] && !S.images.has(S.drives[l])) S.drives[l] = null;
+    }
+  }
+  if (sd !== null) {
+    S.sd = sd;
+    S.sdState = sd ? "ok" : "none";
+    if (!sd) for (const l of "abcd") if (S.drives[l] && !S.images.get(S.drives[l])?.builtin) S.drives[l] = null;
+  }
+  if (["exfat", "fat32", "fat16"].includes(q.get("fs"))) S.sdFs = q.get("fs");
+  // a card that is mounted ("ok") but whose file system the board could not read
+  if (q.get("fs") === "unknown") S.sdFs = null;
+  // sd.error with state "ok": a note about a card that is mounted
+  if (q.has("sderror")) S.sdNote = q.get("sderror") || null;
+  if (q.has("partfail")) S.partFail = Number(q.get("partfail")) || 0;
+  if (flag("paused") !== null) S.paused = flag("paused");
+  if (flag("slow") !== null) S.slow = flag("slow");
+  if (flag("jobfail") !== null) S.jobFail = flag("jobfail");
+  if (q.has("jobms")) S.jobMs = Math.max(200, Number(q.get("jobms")) || 5000);
+  if (q.has("free")) S.sdFreeOverride = q.get("free") === "" ? null : Number(q.get("free"));
+  if (q.has("busy")) {
+    const im = S.images.get(q.get("busy"));
+    if (im) im.busy = 1;
+  }
+  if (q.has("idle")) {
+    const im = S.images.get(q.get("idle"));
+    if (im) im.busy = 0;
+  }
+  send(res, 200, {
+    sd: S.sd, paused: S.paused, slow: S.slow, jobfail: S.jobFail, jobms: S.jobMs,
+    free: S.sdFreeOverride, fs: S.sdFs, sderror: S.sdNote, partfail: S.partFail,
+    upload: S.upload && { id: S.upload.id, total: S.upload.total, received: S.upload.received },
+    receiving: S.receiving, last: S.last, resets: S.resets, clock: now(),
+  });
+}
+
+/**
+ * Handle one request. Resolves to false when the URL is not the mock's
+ * (the caller then serves static files).
+ */
+export async function handle(req, res) {
+  const url = new URL(req.url ?? "/", "http://mock");
+  if (!url.pathname.startsWith("/api/") && !url.pathname.startsWith("/mock/")) return false;
+  let seg;
+  try {
+    seg = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  } catch {
+    fail(res, 400, "Bad URL");
+    return true;
+  }
+  const q = url.searchParams;
+  const m = req.method ?? "GET";
+
+  try {
+    if (seg[0] === "mock") {
+      if (seg[1] === "set") mockSet(res, q);
+      else fail(res, 404, "Not found");
+      return true;
+    }
+    const [, what, a, b] = seg;
+    const n = seg.length;
+
+    if (what === "state" && n === 2 && m === "GET") {
+      send(res, 200, stateJson());
+    } else if (what === "drive" && n === 3 && m === "PUT" && "abcd".includes(a) && a.length === 1) {
+      await drivePut(req, res, a);
+    } else if (what === "reset" && n === 2 && m === "POST") {
+      await consume(req);
+      S.resets++;
+      ok(res);
+    } else if (what === "defaults" && n === 2 && m === "POST") {
+      await consume(req);
+      for (const l of "abcd") {
+        const id = DEFAULT_DRIVES[l];
+        S.drives[l] = id && S.images.has(id) ? id : null;
+      }
+      S.resets++;
+      ok(res);
+    } else if (what === "time" && n === 2 && m === "POST") {
+      const body = await readJson(req);
+      const t = body && typeof body.local === "string" ? new Date(body.local) : null;
+      if (!t || Number.isNaN(t.getTime())) fail(res, 400, "Bad time");
+      else {
+        S.clockOffset = t.getTime() - Date.now();
+        ok(res);
+      }
+    } else if (what === "sd" && a === "format" && n === 3 && m === "POST") {
+      const body = await readJson(req);
+      const fs = body?.fs ?? "exfat";
+      if (!body || body.confirm !== "erase") fail(res, 400, "Bad request");
+      else if (fs !== "exfat" && fs !== "fat32") fail(res, 400, "The file system is exfat or fat32");
+      else if (S.sdState === "none") fail(res, 400, "No SD card");
+      else if (S.sdState === "ok") fail(res, 409, "The SD card is readable: it is not formatted from here");
+      else if (S.sdState === "formatting") fail(res, 409, "The image is busy");
+      else {
+        S.sdState = "formatting";
+        S.sdError = null;
+        setTimeout(() => {
+          if (S.sdState !== "formatting") return;
+          if (S.formatFail) {
+            S.sdState = "unreadable";
+            S.sdError = "The SD card could not be formatted";
+          } else {
+            S.sdState = "ok";
+            S.sd = true;
+            S.sdFs = fs;
+            S.sdNote = null;
+          }
+        }, 3000);
+        send(res, 202, { ok: true });
+      }
+    } else if (what === "upload" && n === 2 && m === "DELETE") {
+      S.upload = null;
+      ok(res);
+    } else if (what === "images" && n === 2 && m === "POST") {
+      await imageCreate(req, res);
+    } else if (what === "images" && n === 4 && m === "PUT") {
+      await imagePut(req, res, a, b, q);
+    } else if (what === "images" && n === 4 && (m === "GET" || m === "DELETE")) {
+      const im = S.images.get(imageKey(`${a}/${b}`));
+      if (!im || !visible(im)) fail(res, 404, `No image ${a}/${b}`);
+      else if (m === "GET") imageGet(res, im);
+      else imageDelete(res, im);
+    } else if ((what === "fs" || what === "file" || what === "mkdir") && n === 4) {
+      const im = S.images.get(imageKey(`${a}/${b}`));
+      if (!im || !visible(im)) {
+        if (m === "PUT") await failBody(req, res, 404, `No image ${a}/${b}`);
+        else fail(res, 404, `No image ${a}/${b}`);
+      } else await fsEndpoint(req, res, what, im, q);
+    } else {
+      if (m === "PUT" || m === "POST") await failBody(req, res, 404, "Not found");
+      else fail(res, 404, "Not found");
+    }
+  } catch (e) {
+    if (!res.headersSent) fail(res, 500, String(e?.message ?? e));
+    else res.destroy();
+  }
+  return true;
+}

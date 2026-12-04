@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "esp_err.h"
@@ -24,6 +25,14 @@
 #include "usb/hid_host.h"
 #include "usb/hid_usage_keyboard.h"
 #include "usb/hid_usage_mouse.h"
+
+#ifdef USE_DISKMGR
+/* overlay.c: the disk menu's hot key and its keys are kept from the guest */
+void kbd_event(int is_down, int linux_keycode);
+#define KBD_EVENT(down, code) kbd_event(down, code)
+#else
+#define KBD_EVENT(down, code) ps2_put_keycode(globals.kbd, down, code)
+#endif
 
 int hid_usage_to_ps2input(int hid);
 const char *hid_usage_to_name(uint8_t code);
@@ -159,7 +168,7 @@ static void hid_host_keyboard_report_callback(const uint8_t *const data, const i
 
             //int ps2code = hid_usage_to_ps2input(hid_code);
             int linuxCode = hid_usage_to_linux_keycode(hid_code);
-            ps2_put_keycode(globals.kbd, is_down, linuxCode);
+            KBD_EVENT( is_down, linuxCode);
 
             // ESP_LOGE("HID",
             //          "MOD EVENT: %s HID=%02X (%s)  PS2=0x%X  Linux=%d",
@@ -184,7 +193,7 @@ static void hid_host_keyboard_report_callback(const uint8_t *const data, const i
 
             //int ps2code = hid_usage_to_ps2input(prev_keys[i]);
             int linuxCode = hid_usage_to_linux_keycode(prev_keys[i]);
-            ps2_put_keycode(globals.kbd, false, linuxCode);
+            KBD_EVENT( false, linuxCode);
             // ESP_LOGE("HID",
             //          "RELEASE EVENT: HID=%02X (%s)  PS2=0x%X   Linux=%d",
             //          prev_keys[i],
@@ -202,7 +211,7 @@ static void hid_host_keyboard_report_callback(const uint8_t *const data, const i
 
             //int ps2code = hid_usage_to_ps2input(kb_report->key[i]);
             int linuxCode = hid_usage_to_linux_keycode(kb_report->key[i]);
-            ps2_put_keycode(globals.kbd, true, linuxCode);
+            KBD_EVENT( true, linuxCode);
             // ESP_LOGE("HID",
             //          "PRESS EVENT: HID=%02X (%s)  PS2=0x%X   Linux=%d",
             //          kb_report->key[i],
@@ -467,7 +476,12 @@ void usb_setup(void)
 
     ESP_LOGI(TAG, "Waiting for HID Device to be connected");
 
+#ifdef SLOW_TASK_STACK_CAPS
+    xTaskCreatePinnedToCoreWithCaps(usb_task, "usb_task", 2048, NULL, 0, NULL, 0,
+                                    SLOW_TASK_STACK_CAPS);
+#else
     xTaskCreatePinnedToCore(usb_task, "usb_task", 2048, NULL, 0, NULL, 0);
+#endif
 }
 void usb_task(void *arg)
 {

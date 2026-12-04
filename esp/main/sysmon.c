@@ -9,6 +9,7 @@
 // by DMA) does not show up here at all.
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,11 @@ static void sysmon_task(void *arg)
 			(unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+		/* what drivers can use for DMA (USB endpoints, Ethernet buffers):
+		   a part of the internal RAM, and the first to run out */
+		fprintf(stderr, "sysmon:   internal for DMA %u free (largest %u)\n",
+			(unsigned) heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+			(unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 #ifdef USE_LCD_HDMI_LT8912B
 		{
 			// totals kept by lcd_hdmi_lt8912b.c
@@ -163,7 +169,12 @@ static void sysmon_task(void *arg)
 
 void sysmon_start(void)
 {
+#ifdef SLOW_TASK_STACK_CAPS
+	xTaskCreatePinnedToCoreWithCaps(sysmon_task, "sysmon", 3072, NULL, 1, NULL, 0,
+					SLOW_TASK_STACK_CAPS);
+#else
 	xTaskCreatePinnedToCore(sysmon_task, "sysmon", 4096, NULL, 1, NULL, 0);
+#endif
 }
 
 #else

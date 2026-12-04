@@ -23,6 +23,16 @@ else()
     add_definitions(-DUSE_FAST)
 endif()
 
+# The disk manager's web UI: built from ../web (npm run build) into www/ and
+# committed there, so that a firmware build needs no Node.
+set(WEB_UI_FILES "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/www/index.html.gz" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/www/app.js.gz" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/www/app.css.gz")
+    set(WEB_UI_FILES EMBED_FILES "www/index.html.gz" "www/app.js.gz" "www/app.css.gz")
+    add_definitions(-DWEB_UI_EMBEDDED)
+endif()
+
 idf_component_register(SRCS "esp_main.c"
 "../../adlib.c"
 "../../fmopl.c"
@@ -55,6 +65,16 @@ ${JIT_SRC}
 "usb_hid.c"
 "usb_input.c"
 "sysmon.c"
+"diskmgr.c"
+"overlay.c"
+"imgfs.c"
+"imgio.c"
+"mkfat16.c"
+"dmsys.c"
+"dmconsole.c"
+"eth.c"
+"web.c"
+${WEB_UI_FILES}
 INCLUDE_DIRS "")
 
 if(NOT DEFINED BOARD)

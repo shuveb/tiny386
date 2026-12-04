@@ -2,6 +2,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "driver/i2s_std.h"
 #include "common.h"
 
@@ -173,6 +174,11 @@ void i2s_main()
 #ifdef USE_ES8311
 	ESP_ERROR_CHECK(es8311_codec_init());
 #endif
+#ifdef AUDIO_TASK_STACK_CAPS
+	xTaskCreatePinnedToCoreWithCaps(i2s_task, "i2s_task", 4096, NULL, 0, NULL, 0,
+					AUDIO_TASK_STACK_CAPS);
+#else
 	xTaskCreatePinnedToCore(i2s_task, "i2s_task", 4096, NULL, 0, NULL, 0);
+#endif
 #endif
 }

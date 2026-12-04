@@ -17,9 +17,180 @@
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 #endif
 
+#ifdef USE_DISKMGR
+#include "esp_heap_caps.h"
+#include "ff.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
+#include "diskio_wl.h"
+#endif
+
 static const char *TAG = "storage";
 void *rawsd;
 static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
+
+#if defined(USE_DISKMGR) && defined(SD_CLK) && !defined(USE_RAWSD)
+/* A card that answered but whose file system did not mount, and what is
+   needed to try again: the disk manager can format it (storage_sd_format). */
+int storage_sd_unreadable;
+static sdmmc_host_t sd_host;
+static sdmmc_slot_config_t sd_slot;
+static esp_vfs_fat_sdmmc_mount_config_t sd_mount;
+
+static void sd_host_deinit(void)
+{
+	if (sd_host.flags & SDMMC_HOST_FLAG_DEINIT_ARG)
+		sd_host.deinit_p(sd_host.slot);
+	else
+		sd_host.deinit();
+}
+
+/* A file system onto the card, which has none FatFs can read: one partition,
+   exFAT or FAT32 as asked (FatFs makes it FAT16 on a card too small for
+   FAT32, under about 1 GB).  IDF's own format_if_mount_failed picks FAT32
+   below 32 GiB and exFAT from there, with no say in it, so the card is
+   brought up and formatted here and mounted the usual way afterwards.
+   The mount's ESP_FAIL covers every way f_mount() can fail, a read error on
+   a card full of images among them, so the card is looked at once more here
+   and erased only when FatFs says there is no file system on it.  *why: what
+   to tell the user when it was not done. */
+static esp_err_t sd_make_fs(int exfat, const char **why)
+{
+	const size_t work_size = 32 * 1024;
+	LBA_t whole[4] = { 100, 0, 0, 0 };  /* one partition, all of the card */
+	BYTE pdrv = FF_DRV_NOT_USED;
+	sdmmc_card_t *card = calloc(1, sizeof(*card));
+	/* (from PSRAM: the SD driver cannot write straight from RTC RAM, where
+	   this task's stack may be) */
+	void *work = heap_caps_malloc(work_size, MALLOC_CAP_SPIRAM);
+	/* (zeroed: FatFs allocates its sector buffer when the pointer is NULL) */
+	FATFS *probe = heap_caps_calloc(1, sizeof(*probe), MALLOC_CAP_SPIRAM);
+	esp_err_t ret = card && work && probe ? ESP_OK : ESP_ERR_NO_MEM;
+	int host_up = 0;
+
+	*why = "Out of memory: the SD card was not formatted";
+	if (ret == ESP_OK) {
+		*why = "The SD card does not answer: it was not formatted";
+		ret = sd_host.init();
+		host_up = ret == ESP_OK;
+	}
+	if (ret == ESP_OK)
+		ret = sdmmc_host_init_slot(sd_host.slot, &sd_slot);
+	if (ret == ESP_OK)
+		ret = sdmmc_card_init(&sd_host, card);
+	if (ret == ESP_OK && (ff_diskio_get_drive(&pdrv) != ESP_OK || pdrv == FF_DRV_NOT_USED)) {
+		*why = "Too many volumes are in use: the SD card was not formatted";
+		ret = ESP_ERR_NOT_FOUND;
+	}
+	if (ret == ESP_OK) {
+		char drv[3] = { (char) ('0' + pdrv), ':', 0 };
+		ff_diskio_register_sdmmc(pdrv, card);
+		FRESULT seen = f_mount(probe, drv, 1);
+		f_mount(NULL, drv, 0);
+		if (seen != FR_NO_FILESYSTEM) {
+			ESP_LOGE(TAG, "The card is not erased: looking for a file system "
+				 "on it gave FatFs %d, not \"none\"", (int) seen);
+			*why = seen == FR_OK ?
+				"The SD card has a file system: it was not formatted" :
+				"The SD card cannot be read reliably (is it seated well, or "
+				"damaged?): it was not formatted, in case it holds files";
+			ret = ESP_ERR_INVALID_STATE;
+			ff_diskio_unregister(pdrv);
+		}
+	}
+	if (ret == ESP_OK) {
+		char drv[3] = { (char) ('0' + pdrv), ':', 0 };
+		/* FAT32 with 16 KB clusters as the mount's own format would;
+		   exFAT with FatFs's choice (32 KB, 128 KB from 32 GiB) */
+		const MKFS_PARM opt = { exfat ? FM_EXFAT : FM_FAT | FM_FAT32, 2, 0, 0,
+					exfat ? 0 : 16 * 1024 };
+		FRESULT fr = f_fdisk(pdrv, whole, work);
+		*why = "Writing the new file system to the SD card failed "
+		       "(is it write-protected or damaged?)";
+		if (fr != FR_OK) {
+			ESP_LOGE(TAG, "f_fdisk failed (%d)", fr);
+			ret = ESP_FAIL;
+		} else if ((fr = f_mkfs(drv, &opt, work, work_size)) != FR_OK) {
+			ESP_LOGE(TAG, "f_mkfs failed (%d)", fr);
+			ret = ESP_FAIL;
+		}
+		ff_diskio_unregister(pdrv);
+	}
+	if (host_up)
+		sd_host_deinit();
+	free(probe);
+	free(work);
+	free(card);
+	return ret;
+}
+
+/* Format the card, if (and only if) it has no file system, and mount it.
+   0: formatted, /sdcard is there.  1: it mounted as it is, nothing was
+   erased.  -1: not done, *why says what happened. */
+int storage_sd_format(int exfat, const char **why)
+{
+	sdmmc_card_t *card = NULL;
+	*why = "";
+	if (!storage_sd_unreadable) {
+		*why = "The SD card does not need formatting";
+		return -1;
+	}
+	esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &sd_host, &sd_slot, &sd_mount, &card);
+	if (ret == ESP_OK) {
+		/* (it mounts after all: not ours to erase) */
+		ESP_LOGW(TAG, "The card mounts: it is not formatted");
+		storage_sd_unreadable = 0;
+		rawsd = card;
+		return 1;
+	}
+	if (ret != ESP_FAIL) {
+		/* (ESP_FAIL is "f_mount() failed"; anything else, out of memory
+		   say, tells nothing about what is on the card) */
+		ESP_LOGE(TAG, "The card could not be looked at (%s): it is not formatted",
+			 esp_err_to_name(ret));
+		*why = "The SD card could not be looked at: it was not formatted";
+		return -1;
+	}
+	ret = sd_make_fs(exfat, why);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "Formatting the card failed (%s)", esp_err_to_name(ret));
+		return -1;
+	}
+	ret = esp_vfs_fat_sdmmc_mount("/sdcard", &sd_host, &sd_slot, &sd_mount, &card);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "The formatted card does not mount (%s)", esp_err_to_name(ret));
+		*why = "The SD card was formatted but cannot be read back";
+		return -1;
+	}
+	ESP_LOGI(TAG, "Card formatted (%s) and mounted", exfat ? "exFAT" : "FAT32");
+	*why = "";
+	storage_sd_unreadable = 0;
+	rawsd = card;
+	return 0;
+}
+#endif
+
+#ifdef USE_DISKMGR
+/* "/sdcard/HDD/X.IMG" -> "1:/HDD/X.IMG", the name FatFs's own calls take
+   (imgio.h: files past 2 GB are out of reach of the POSIX calls).
+   -1: not on a FAT volume that is mounted. */
+int storage_ff_path(const char *path, char *out, size_t size)
+{
+	BYTE pdrv = FF_DRV_NOT_USED;
+	size_t skip = 0;
+	if (strncmp(path, "/sdcard/", 8) == 0 && rawsd) {
+		pdrv = ff_diskio_get_pdrv_card(rawsd);
+		skip = 7;
+	} else if (strncmp(path, "/spiflash/", 10) == 0 && s_wl_handle != WL_INVALID_HANDLE) {
+		pdrv = ff_diskio_get_pdrv_wl(s_wl_handle);
+		skip = 9;
+	}
+	if (pdrv == FF_DRV_NOT_USED ||
+	    snprintf(out, size, "%d:%s", pdrv, path + skip) >= (int) size)
+		return -1;
+	return 0;
+}
+#endif
 
 #ifdef USE_HOSTED_WIFI
 static esp_err_t sdmmc_host_init_dummy(void)
@@ -41,7 +212,15 @@ void storage_init(void)
 	// Options for mounting the filesystem.
 	esp_vfs_fat_sdmmc_mount_config_t sdmount_config = {
 		.format_if_mount_failed = false,
+#ifdef USE_DISKMGR
+		/* files opened through the VFS only: the floppies in A: and B:,
+		   the ini, folder listings.  Hard disk images, uploads, downloads
+		   and the image browser open FatFs files directly (imgio.c) and
+		   are not counted here. */
+		.max_files = 10,
+#else
 		.max_files = 5,
+#endif
 		.allocation_unit_size = 16 * 1024
 	};
 	sdmmc_card_t *card;
@@ -126,6 +305,16 @@ void storage_init(void)
 		ESP_LOGI(TAG, "Filesystem mounted");
 		sd_mount_ok = true;
 	}
+#ifdef USE_DISKMGR
+	if (!sd_mount_ok) {
+		card = NULL;    /* rawsd says whether there is a card */
+		/* ESP_FAIL: the card is there, FatFs found nothing it can read */
+		storage_sd_unreadable = ret == ESP_FAIL;
+		sd_host = host;
+		sd_slot = slot_config;
+		sd_mount = sdmount_config;
+	}
+#endif
 #else
 	esp_err_t ret;
 	sdmmc_card_t *card = malloc(sizeof(sdmmc_card_t));
@@ -286,6 +475,10 @@ void storage_init(void)
 
 	// mount spiflash, only if sdcard is not mounted
 	// to save memory
+#ifdef USE_DISKMGR
+	// (the disk manager lists the images in flash next to the card's)
+	sd_mount_ok = false;
+#endif
 	if (!sd_mount_ok) {
 		const esp_vfs_fat_mount_config_t spiflash_cfg = {
 			.max_files = 4,

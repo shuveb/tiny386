@@ -15,6 +15,8 @@
 #include "esp_vfs.h"
 #include "esp_vfs_fat.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 
 #include "../../ini.h"
 #include "../../pc.h"
@@ -22,10 +24,25 @@
 
 //
 #include "esp_private/system_internal.h"
+#ifdef USE_DISKMGR
+#include "diskmgr.h"
+/* time the PC stood still with the disk menu open: not on its clock */
+static uint32_t clock_skipped;
+void emu_clock_skip(uint32_t us)
+{
+	clock_skipped += us;
+}
+
+uint32_t get_uticks()
+{
+	return (uint32_t) esp_system_get_time() - clock_skipped;
+}
+#else
 uint32_t get_uticks()
 {
 	return esp_system_get_time();
 }
+#endif
 
 void *psmalloc(long size);
 void *fbmalloc(long size);
@@ -86,6 +103,10 @@ int load_rom(void *phys_mem, const char *file, uword addr, int backward)
 	return len;
 }
 
+#define EXTMEM_FROM 4096
+/* once the PC is made: the network and the web server allocate from here on */
+#define EXTMEM_FROM_RUNNING 256
+
 //
 EventGroupHandle_t global_event_group;
 struct Globals globals;
@@ -100,7 +121,9 @@ typedef struct {
 Console *console_init(int width, int height)
 {
 	Console *c = malloc(sizeof(Console));
+#ifndef REDRAW_DIRECT
 	c->fb1 = fbmalloc(LCD_WIDTH * LCD_HEIGHT / NN * 2);
+#endif
 	if (globals.panel_fb) {
 		/* Zero-copy: VGA renders directly into the RGB DMA frame buffer */
 		c->fb = globals.panel_fb;
@@ -175,8 +198,31 @@ static int pc_main(const char *file)
 		conf.height = LCD_HEIGHT;
 	}
 
+#ifdef USE_DISKMGR
+	/* the drive choices made in the disk menu or the web UI win over the ini's */
+	diskmgr_boot_config(&conf);
+#endif
+#if CONFIG_SPIRAM_USE_MALLOC
+	/* the emulator's own state stays in internal RAM (see app_main()) */
+	heap_caps_malloc_extmem_enable(131072);
+#endif
 	Console *console = console_init(conf.width, conf.height);
 	PC *pc = pc_new(redraw, console, console->fb, &conf);
+#if CONFIG_SPIRAM_USE_MALLOC
+	heap_caps_malloc_extmem_enable(EXTMEM_FROM_RUNNING);
+#endif
+#ifdef USE_DISKMGR
+	diskmgr_start(pc, console->fb);
+#endif
+#if CONFIG_SPIRAM_USE_MALLOC
+	/* malloc() falls back to PSRAM when internal RAM is used up; the
+	   emulator's own state must not be what ends up there */
+	if (esp_ptr_external_ram(pc) || esp_ptr_external_ram(pc->cpu) ||
+	    esp_ptr_external_ram(pc->pic) || esp_ptr_external_ram(pc->i8042))
+		fprintf(stderr, "WARNING: emulator state is in PSRAM (internal RAM ran out): slower\n");
+	fprintf(stderr, "internal RAM free after pc_new: %u\n",
+		(unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#endif
 	console->pc = pc;
 	globals.pc = pc;
 	globals.kbd = pc->kbd;
@@ -184,9 +230,17 @@ static int pc_main(const char *file)
 	xEventGroupSetBits(global_event_group, BIT0);
 
 	load_bios_and_reset(pc);
+#ifdef USE_ETH
+	xEventGroupSetBits(global_event_group, BIT2);   /* app_main(): network may start */
+#endif
 
 	pc->boot_start_time = get_uticks();
 	for (; pc->shutdown_state != 8;) {
+#ifdef USE_DISKMGR
+		/* a drive change from another task, or the disk menu */
+		if (diskmgr_pending)
+			diskmgr_poll();
+#endif
 		pc_step(pc);
 	}
 	return 0;
@@ -207,6 +261,9 @@ struct esp_ini_config {
 	char ssid[16];
 	char pass[32];
 	int enable_usb;
+#ifdef USE_ETH
+	eth_config_t eth;
+#endif
 };
 
 static void i386_task(void *arg)
@@ -266,6 +323,18 @@ static int parse_ini(void* user, const char* section,
 				strcpy(conf->pass, value);
 		} else if (NAME("enable_usb")) {
 			conf->enable_usb = atoi(value);
+#ifdef USE_ETH
+		} else if (NAME("hostname")) {
+			strlcpy(conf->eth.hostname, value, sizeof(conf->eth.hostname));
+		} else if (NAME("ip")) {
+			strlcpy(conf->eth.ip, value, sizeof(conf->eth.ip));
+		} else if (NAME("netmask")) {
+			strlcpy(conf->eth.netmask, value, sizeof(conf->eth.netmask));
+		} else if (NAME("gateway")) {
+			strlcpy(conf->eth.gateway, value, sizeof(conf->eth.gateway));
+		} else if (NAME("web")) {
+			conf->eth.web = atoi(value);
+#endif
 		}
 	}
 #undef SEC
@@ -276,6 +345,16 @@ static int parse_ini(void* user, const char* section,
 void app_main(void)
 {
 	global_event_group = xEventGroupCreate();
+#if CONFIG_SPIRAM_USE_MALLOC
+	/*
+	 * Internal RAM is short: the 512 KB L2 cache leaves 256 KB of it, and
+	 * what can be used for DMA (drivers need that) is about 100 KB of
+	 * heap.  So malloc() puts blocks of EXTMEM_FROM bytes and more in
+	 * PSRAM (the file caches of the FAT mounts are the big ones), except
+	 * while the emulator makes its own structures in pc_main().
+	 */
+	heap_caps_malloc_extmem_enable(EXTMEM_FROM);
+#endif
 
 #ifdef ESPDEBUG
 	uart_config_t uart_config = {
@@ -295,6 +374,9 @@ void app_main(void)
 
 	i2s_main();
 	storage_init();
+#ifdef USE_DISKMGR
+	diskmgr_init();
+#endif
 
 	esp_psram_init();
 #ifndef PSRAM_ALLOC_LEN
@@ -313,6 +395,9 @@ void app_main(void)
 		NULL,
 	};
 	static struct esp_ini_config config;
+#ifdef USE_ETH
+	config.eth.web = 1;
+#endif
 	for (int i = 0; files[i]; i++) {
 		if (ini_parse(files[i], parse_ini, &config) == 0) {
 			config.filename = files[i];
@@ -329,9 +414,30 @@ void app_main(void)
 		wifi_main(config.ssid, config.pass);
 	}
 
+#if defined(USE_DISKMGR) && defined(DISKMGR_CONSOLE)
+	dmconsole_start();
+#endif
+
 	if (psram) {
+#ifdef USE_DISKMGR
+		/* the disk menu runs on this task and makes file calls (long names
+		   are put together on the stack) */
+		xTaskCreatePinnedToCore(i386_task, "i386_main", 6144, &config, 3, NULL, 1);
+#else
 		xTaskCreatePinnedToCore(i386_task, "i386_main", 4096, &config, 3, NULL, 1);
+#endif
 		xTaskCreatePinnedToCore(vga_task, "vga_task", 4096, NULL, 0, NULL, 0);
 	}
+#ifdef USE_ETH
+	/* The network starts once the PC has its memory and its BIOS is
+	   loaded.  What is left of the internal RAM is little: the
+	   emulator's own structures must not end up in PSRAM (malloc() goes
+	   there when internal RAM runs out), and reading the BIOS from flash
+	   borrows about 16 KB of the heap the Ethernet MAC needs its buffers
+	   from; started at the same moment, the MAC failed on some boots. */
+	xEventGroupWaitBits(global_event_group, BIT2, pdFALSE, pdFALSE,
+			    psram ? portMAX_DELAY : 0);
+	eth_start(&config.eth);
+#endif
 	sysmon_start();
 }

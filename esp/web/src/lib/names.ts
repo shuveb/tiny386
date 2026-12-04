@@ -1,0 +1,53 @@
+// Upper-case 8.3 names, the rule from API.md:
+// A-Z 0-9 _ - ~ ! # $ % & ( ) @ ^ { } '
+const CH = "A-Z0-9_\\-~!#$%&()@^{}'";
+const NAME_RE = new RegExp(`^[${CH}]{1,8}(\\.[${CH}]{1,3})?$`);
+const NOT_CH = new RegExp(`[^${CH}]`, "g");
+const HAS_BAD = new RegExp(`[^${CH}.]`);
+const RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/;
+
+/** Null when `name` is a valid upper-case 8.3 name, else what is wrong with it. */
+export function nameError(name: string): string | null {
+  if (!name) return "Enter a name";
+  if (NAME_RE.test(name)) {
+    return RESERVED.test(name.split(".")[0]) ? "This name is reserved by DOS" : null;
+  }
+  if (/[a-z]/.test(name)) return "Use upper-case letters";
+  const dots = name.split(".").length - 1;
+  if (dots > 1) return "Only one dot is allowed";
+  const [base, ext = ""] = name.split(".");
+  if (HAS_BAD.test(name)) return "Allowed: A-Z 0-9 _ - ~ ! # $ % & ( ) @ ^ { } '";
+  if (base.length === 0) return "The name before the dot is missing";
+  if (base.length > 8) return "At most 8 characters before the dot";
+  if (dots === 1 && ext.length === 0) return "The extension after the dot is missing";
+  if (ext.length > 3) return "At most 3 characters after the dot";
+  return "Not a valid 8.3 name";
+}
+
+/** Upper-case 8.3 name proposed for a file called `original`. */
+export function proposeName(original: string, defaultExt = ""): string {
+  const up = original.toUpperCase().trim();
+  const dot = up.lastIndexOf(".");
+  const clean = (s: string) => s.replace(NOT_CH, "");
+  let base = clean(dot > 0 ? up.slice(0, dot) : up).slice(0, 8);
+  let ext = clean(dot > 0 ? up.slice(dot + 1) : "").slice(0, 3);
+  if (!base) base = "FILE";
+  if (RESERVED.test(base)) base = (base + "_").slice(0, 8);
+  if (!ext) ext = defaultExt;
+  return ext ? `${base}.${ext}` : base;
+}
+
+/** Adds `.IMG` when the name has no extension: the board lists only *.IMG as images. */
+export function asImageName(name: string): string {
+  return name && !name.includes(".") ? `${name}.IMG` : name;
+}
+
+/** Null when `name` can be an image's name (8.3 ending in .IMG), else what is wrong with it. */
+export function imageNameError(name: string): string | null {
+  return nameError(name) ?? (name.endsWith(".IMG") ? null : "Image names end in .IMG");
+}
+
+/** Upper-case 8.3 image name proposed for a file called `original`: its base name and .IMG. */
+export function proposeImageName(original: string): string {
+  return `${proposeName(original).split(".")[0]}.IMG`;
+}

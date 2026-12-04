@@ -423,6 +423,9 @@ struct EMULINK {
 	// fake floppy drive
 	FILE *fdd[2];
 	int fdfmti[2];
+	// drives the BIOS is told about even with no image in them, so that
+	// one can be put in later (emulink_floppy_drives())
+	int fd_always;
 };
 
 EMULINK *emulink_init()
@@ -440,6 +443,12 @@ int emulink_attach_floppy(EMULINK *e, int i, const char *filename)
 			fclose(e->fdd[i]);
 			e->fdd[i] = NULL;
 		}
+		/* a transfer in progress on the old image ends with an error */
+		if (e->cmd == 0x101 || e->cmd == 0x102) {
+			e->cmd = -1;
+			e->dataleft = 0;
+			e->status = -1;
+		}
 		if (filename)
 			e->fdd[i] = fopen(filename, "r+b");
 		if (!e->fdd[i])
@@ -453,8 +462,27 @@ int emulink_attach_floppy(EMULINK *e, int i, const char *filename)
 				return 0;
 			}
 		}
+		/* not the size of any floppy: no image in the drive */
+		fclose(e->fdd[i]);
+		e->fdd[i] = NULL;
 		return -1;
 	}
+	return 0;
+}
+
+/* Bit i set: the BIOS finds floppy drive i at boot even when it is empty
+   (as a 1.44 MB drive), so that an image can be put in while the machine
+   runs.  Reading an empty drive fails at once. */
+void emulink_floppy_drives(EMULINK *e, int mask)
+{
+	e->fd_always = mask;
+}
+
+int emulink_floppy_is_size(long size)
+{
+	for (int j = 0; fmt[j].sectors; j++)
+		if (size == fmt[j].sectors * fmt[j].tracks * fmt[j].heads * 512)
+			return 1;
 	return 0;
 }
 
@@ -493,9 +521,9 @@ static void exec_cmd(EMULINK *e)
 		break;
 	case 0x100:
 		e->status = 0;
-		if (e->fdd[0])
+		if (e->fdd[0] || (e->fd_always & 1))
 			e->status |= 0x40;
-		if (e->fdd[1])
+		if (e->fdd[1] || (e->fd_always & 2))
 			e->status |= 0x04;
 		e->cmd = -1;
 		break;

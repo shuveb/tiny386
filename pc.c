@@ -815,6 +815,7 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 		}
 	}
 
+	pc->fill_cmos = conf->fill_cmos;
 	if (conf->fill_cmos)
 		ide_fill_cmos(pc->ide, pc->cmos, cmos_set);
 
@@ -889,6 +890,19 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 	pc->shutdown_state = 0;
 	pc->reset_request = 0;
 	return pc;
+}
+
+/* Another image file in hard disk 0 or 1 of the first IDE channel (C:, D:),
+   or none (path NULL), while the machine runs.  The guest has to be reset
+   afterwards: pc->reset_request = 1.  -1: the file cannot be opened, or the
+   drive is not a hard disk with an image file; nothing has changed then. */
+int pc_change_hd(PC *pc, int drive, const char *path)
+{
+	if (ide_change_hd(pc->ide, drive, path) != 0)
+		return -1;
+	if (pc->fill_cmos)
+		ide_fill_cmos(pc->ide, pc->cmos, cmos_set);
+	return 0;
 }
 
 void mixer_callback (void *opaque, uint8_t *stream, int free)
