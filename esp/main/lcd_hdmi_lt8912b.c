@@ -269,17 +269,22 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h)
 /*
  * For sysmon.c.  The DPI driver restarts the read-out of the frame buffer
  * from its DMA interrupt, once a frame.  When that interrupt is held off for
- * a few milliseconds (interrupts off on core 0: a long critical section) the
- * read-out starts late, two frames go out broken and a capture card or
- * monitor shows a blue flash of the whole screen.  So the time between two
- * of these interrupts is watched: 16.7 ms when all is well.
+ * a few milliseconds the read-out starts late, two frames go out broken and
+ * a capture card or monitor shows a blue flash of the whole screen.  What
+ * holds it off: a long critical section on this core, or on the other one
+ * with a lock this core's interrupts wait for (the kernel's, the heap's);
+ * and, the interrupt not being in IRAM, a flash write or erase.  So the time
+ * between two of these interrupts is watched: 16.7 ms when all is well.
+ * Gaps over HDMI_LATE_US count as late: half a millisecond more than a frame,
+ * about what the vertical blanking (21 lines, 0.47 ms) can take.  They are
+ * within 0.1 ms of a frame otherwise.  A shorter delay is not seen here.
  *
  * hdmi_stat_frames: frames sent.  hdmi_stat_gap_min/max: shortest and longest
  * time between two, in us (sysmon.c resets them).  hdmi_late_at/gap: a ring
  * of the late ones (time in ms since start, gap in us), hdmi_late_n counts
  * them.
  */
-#define HDMI_LATE_US 18000
+#define HDMI_LATE_US 17200
 uint32_t hdmi_stat_frames, hdmi_stat_gap_max, hdmi_stat_gap_min = ~0u;
 volatile uint32_t hdmi_late_at[8], hdmi_late_gap[8], hdmi_late_n;
 
@@ -307,8 +312,9 @@ static IRAM_ATTR bool hdmi_frame_done(esp_lcd_panel_handle_t panel,
 
 static void hdmi_watch_start(esp_lcd_panel_handle_t panel)
 {
+	/* this sets all the panel's callbacks: add any other one here */
 	const esp_lcd_dpi_panel_event_callbacks_t cbs = {
-		.on_refresh_done = hdmi_frame_done,
+		.on_frame_buf_complete = hdmi_frame_done,
 	};
 	if (esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, NULL) != ESP_OK)
 		ESP_LOGW(TAG, "no frame callback: frames are not counted");
