@@ -40,6 +40,9 @@ between two parts), `receiving` (the image a request is bringing right now) and 
 (id, size and SHA-256 of the last image upload that finished).
 
 `floppy/NOFS.IMG` is an image without a file system (400 from `/api/fs`).
+The mock starts with the folders `hdd/WIN` (one image), `hdd/WIN/OLD` (empty) and
+`floppy/BOOT` (one image). `/mock/set?foreign=<folder id>` puts a file that is no image
+into a folder: it cannot be deleted then, as on the board.
 
 ## Build
 

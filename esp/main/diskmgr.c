@@ -86,7 +86,7 @@ const char *diskmgr_strerror(int err)
 	case DM_ERR_TIMEOUT: return "The emulator did not answer";
 	case DM_ERR_FIXED: return "This drive is set in tiny386.ini and cannot be changed here";
 	case DM_ERR_NAME: return "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
-	case DM_ERR_EXISTS: return "An image of that name exists";
+	case DM_ERR_EXISTS: return "The name is already taken";
 	case DM_ERR_NOSPACE: return "Not enough space on the SD card";
 	case DM_ERR_NOSD:
 		return dm_sd_state == DM_SD_UNREADABLE ? "The SD card cannot be read: it needs formatting" :
@@ -101,6 +101,17 @@ const char *diskmgr_strerror(int err)
 	case DM_ERR_FAT32CARD:
 		return "The SD card is not exFAT, and FAT32 holds no file of 4 GB or more: "
 		       "bigger images need a card formatted exFAT";
+	case DM_ERR_FOLDERNAME:
+		return "Folder names are 1 to 8 characters, upper-case, without a dot (like GAMES)";
+	case DM_ERR_NOFOLDER: return "No such folder";
+	case DM_ERR_DEPTH: return "Folders go 4 deep at most";
+	case DM_ERR_NOTEMPTY: return "The folder is not empty";
+	case DM_ERR_FOREIGN:
+		return "The folder holds files that are not images: they are left, and the folder with them";
+	case DM_ERR_CROSS:
+		return "Floppy images stay under floppy and hard disk images under hdd, "
+		       "and a folder cannot go into itself";
+	case DM_ERR_FOLDERS: return "The card has 64 folders of images: no more can be made";
 	}
 	return "Error";
 }
@@ -116,11 +127,36 @@ int diskmgr_floppy_size(int64_t size)
 	return size > 0 && size <= 4 * 1024 * 1024 && emulink_floppy_is_size((long) size);
 }
 
-static int has_prefix(const char *path, const char *dir)
+/* path lies in dir, however deep */
+static int under(const char *path, const char *dir)
 {
 	size_t n = strlen(dir);
-	return strncasecmp(path, dir, n) == 0 && path[n] == '/' &&
-		path[n + 1] && !strchr(path + n + 1, '/');
+	return strncasecmp(path, dir, n) == 0 && path[n] == '/' && path[n + 1];
+}
+
+/* path lies in dir itself */
+static int has_prefix(const char *path, const char *dir)
+{
+	return under(path, dir) && !strchr(path + strlen(dir) + 1, '/');
+}
+
+static int is_dir(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* a file or a folder is there (stat()'s size is of no use: see file_size()) */
+static int exists(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0;
+}
+
+static void parent_of(const char *path, char *out /* DM_PATH_MAX */)
+{
+	const char *slash = strrchr(path, '/');
+	snprintf(out, DM_PATH_MAX, "%.*s", slash ? (int) (slash - path) : 0, path);
 }
 
 int diskmgr_is_builtin(const char *path)
@@ -156,52 +192,88 @@ int diskmgr_image_name_ok(const char *name)
 	return diskmgr_name_ok(name) && n > 4 && strcmp(name + n - 4, ".IMG") == 0;
 }
 
+int diskmgr_folder_name_ok(const char *name)
+{
+	return diskmgr_name_ok(name) && !strchr(name, '.');
+}
+
+static const struct { const char *dir, *name; } dm_tops[] = {
+	{ DM_DIR_FLOPPY, "floppy" }, { DM_DIR_HDD, "hdd" }, { DM_DIR_BUILTIN, "builtin" },
+};
+#define DM_TOP_BUILTIN 2
+
+/* The path an id stands for: an image's ("hdd/DOS/GAMES.IMG"), or a folder's
+   ("hdd", "hdd/DOS").  Every part is checked, so nothing but names gets
+   into the path. */
+static int parse_id(const char *id, char *path, int image)
+{
+	size_t n = strcspn(id, "/");
+	const char *rest = id + n;      /* "", or "/DOS/GAMES.IMG" */
+	int top = -1, depth = 0;
+	for (int i = 0; i < 3; i++)
+		if (strlen(dm_tops[i].name) == n && strncmp(id, dm_tops[i].name, n) == 0)
+			top = i;
+	if (top < 0 || strlen(id) >= DM_ID_MAX || (image && !rest[0]))
+		return DM_ERR_ARG;
+	if (top == DM_TOP_BUILTIN) {
+		/* images only, no folders; spelled as the ini file has them */
+		if (!image)
+			return DM_ERR_ARG;      /* (rest may be "": nothing after it to look at) */
+		const char *name = rest + 1;
+		n = strlen(name);
+		if (!name[0] || strchr(name, '/') || strchr(name, '\\') ||
+		    strstr(name, "..") || n >= DM_NAME_MAX)
+			return DM_ERR_ARG;
+		if (n < 5 || strcasecmp(name + n - 4, ".img") != 0)
+			return DM_ERR_NAME;
+	}
+	for (const char *p = rest; top != DM_TOP_BUILTIN && *p; ) {
+		const char *name = p + 1;       /* (p is at a '/') */
+		char part[16];
+		n = strcspn(name, "/");
+		int last = image && !name[n];
+		if (n == 0 || n >= sizeof(part))
+			return last ? DM_ERR_NAME : DM_ERR_FOLDERNAME;
+		memcpy(part, name, n);
+		part[n] = 0;
+		if (last) {
+			if (!diskmgr_image_name_ok(part))
+				return DM_ERR_NAME;
+		} else {
+			if (!diskmgr_folder_name_ok(part))
+				return DM_ERR_FOLDERNAME;
+			if (++depth > DM_MAX_DEPTH)
+				return DM_ERR_DEPTH;
+		}
+		p = name + n;
+	}
+	snprintf(path, DM_PATH_MAX, "%s%s", dm_tops[top].dir, rest);
+	return DM_OK;
+}
+
 int diskmgr_id_to_path(const char *id, char *path)
 {
-	const char *slash = strchr(id, '/');
-	const char *dir;
-	int builtin = 0;
-	if (!slash || !slash[1] || strchr(slash + 1, '/') ||
-	    strchr(slash + 1, '\\') || strstr(slash + 1, ".."))
-		return DM_ERR_ARG;
-	size_t n = slash - id;
-	if (n == 6 && strncmp(id, "floppy", 6) == 0)
-		dir = DM_DIR_FLOPPY;
-	else if (n == 3 && strncmp(id, "hdd", 3) == 0)
-		dir = DM_DIR_HDD;
-	else if (n == 7 && strncmp(id, "builtin", 7) == 0) {
-		dir = DM_DIR_BUILTIN;
-		builtin = 1;
-	}
-	else
-		return DM_ERR_ARG;
-	if (strlen(slash + 1) >= DM_NAME_MAX)
-		return DM_ERR_ARG;
-	if (!builtin && !diskmgr_image_name_ok(slash + 1))
-		return DM_ERR_NAME;
-	/* built-in ones are spelled as the ini file has them, but images only */
-	n = strlen(slash + 1);
-	if (builtin && (n < 5 || strcasecmp(slash + 1 + n - 4, ".img") != 0))
-		return DM_ERR_NAME;
-	snprintf(path, DM_PATH_MAX, "%s/%s", dir, slash + 1);
-	return DM_OK;
+	return parse_id(id, path, 1);
+}
+
+int diskmgr_folder_path(const char *id, char *path)
+{
+	return parse_id(id, path, 0);
 }
 
 int diskmgr_path_to_id(const char *path, char *id)
 {
-	static const struct { const char *dir, *name; } dirs[] = {
-		{ DM_DIR_FLOPPY, "floppy" }, { DM_DIR_HDD, "hdd" },
-		{ DM_DIR_BUILTIN, "builtin" },
-	};
 	for (int i = 0; i < 3; i++) {
-		if (has_prefix(path, dirs[i].dir)) {
-			snprintf(id, DM_NAME_MAX + 8, "%s/%s", dirs[i].name,
-				 path + strlen(dirs[i].dir) + 1);
-			/* one spelling for a file, however the ini file wrote it */
-			for (char *p = strchr(id, '/'); *p; p++)
-				*p = toupper((unsigned char) *p);
-			return DM_OK;
-		}
+		const char *dir = dm_tops[i].dir;
+		if (!(i == DM_TOP_BUILTIN ? has_prefix(path, dir) : under(path, dir)))
+			continue;
+		if (snprintf(id, DM_ID_MAX, "%s/%s", dm_tops[i].name,
+			     path + strlen(dir) + 1) >= DM_ID_MAX)
+			break;
+		/* one spelling for a file, however the ini file wrote it */
+		for (char *p = strchr(id, '/'); *p; p++)
+			*p = toupper((unsigned char) *p);
+		return DM_OK;
 	}
 	id[0] = 0;
 	return DM_ERR_NOTFOUND;
@@ -210,9 +282,9 @@ int diskmgr_path_to_id(const char *path, char *id)
 /* floppy or hard disk, by where the image is; built-in ones by their size */
 static int image_kind(const char *path, int64_t size)
 {
-	if (has_prefix(path, DM_DIR_FLOPPY))
+	if (under(path, DM_DIR_FLOPPY))
 		return DM_FLOPPY;
-	if (has_prefix(path, DM_DIR_HDD))
+	if (under(path, DM_DIR_HDD))
 		return DM_HD;
 	return size <= 2949120 && diskmgr_floppy_size(size) ? DM_FLOPPY : DM_HD;
 }
@@ -225,11 +297,23 @@ static char in_use_locked(const char *path)
 	return 0;
 }
 
+/* The claim on a folder covers all that is in it: a path is claimed when a
+   claim is on it, on a folder above it, or on something inside it. */
 static int claimed_locked(const char *path)
 {
 	for (int i = 0; i < DM_NCLAIMS; i++)
-		if (dm_claims[i][0] && strcasecmp(dm_claims[i], path) == 0)
+		if (dm_claims[i][0] && (strcasecmp(dm_claims[i], path) == 0 ||
+					under(dm_claims[i], path) || under(path, dm_claims[i])))
 			return 1;
+	return 0;
+}
+
+/* the image is in a drive, or (path a folder) an image in it is */
+static char tree_in_use_locked(const char *path)
+{
+	for (int i = 0; i < DM_NDRIVES; i++)
+		if (dm_cur[i][0] && (strcasecmp(dm_cur[i], path) == 0 || under(dm_cur[i], path)))
+			return 'a' + i;
 	return 0;
 }
 
@@ -245,7 +329,7 @@ int diskmgr_acquire(const char *path)
 {
 	int ret = DM_ERR_BUSY;
 	xSemaphoreTake(dm_lock, portMAX_DELAY);
-	if (in_use_locked(path)) {
+	if (tree_in_use_locked(path)) {
 		ret = DM_ERR_INUSE;
 	} else if (!claimed_locked(path)) {
 		for (int i = 0; i < DM_NCLAIMS; i++) {
@@ -490,50 +574,419 @@ int diskmgr_sd_space(uint64_t *total, uint64_t *free_bytes)
 	return err == ESP_OK ? 0 : -1;
 }
 
-static int scan_dir(const char *dir, dm_image_t *out, int n, int max)
+static int is_image_name(const char *name)
 {
-	DIR *d = opendir(dir);
-	if (!d) {
-		ESP_LOGW(TAG, "%s cannot be listed: %s", dir, strerror(errno));
-		return n;
-	}
-	struct dirent *e;
-	int builtin = strcmp(dir, DM_DIR_BUILTIN) == 0;
-	while (n < max && (e = readdir(d)) != NULL) {
-		size_t len = strlen(e->d_name);
-		if (len < 5 || len >= DM_NAME_MAX || strcasecmp(e->d_name + len - 4, ".img") != 0)
-			continue;   /* (UPLOAD.TMP, the ini file, ...) */
-		dm_image_t *im = &out[n];
-		memset(im, 0, sizeof(*im));
-		snprintf(im->path, sizeof(im->path), "%s/%.40s", dir, e->d_name);
-		if (file_size(im->path, &im->size) != 0)
-			continue;
-		strlcpy(im->name, e->d_name, sizeof(im->name));
-		diskmgr_path_to_id(im->path, im->id);
-		im->builtin = builtin;
-		im->kind = image_kind(im->path, im->size);
-		n++;
-	}
-	if (n >= max && readdir(d) != NULL)
-		ESP_LOGW(TAG, "more than %d images: the rest of %s is not listed", max, dir);
-	closedir(d);
+	size_t len = strlen(name);
+	return len >= 5 && len < DM_NAME_MAX && strcasecmp(name + len - 4, ".img") == 0;
+}
+
+/* A folder the manager shows: its name, in upper case, in out; else 0 (a
+   long name, a dot in it: such a folder and what is in it are not ours). */
+static int folder_entry(const struct dirent *e, char *out /* 12 */)
+{
+	size_t len = strlen(e->d_name);
+	if (e->d_type != DT_DIR || len == 0 || len > 8)
+		return 0;
+	for (size_t i = 0; i <= len; i++)
+		out[i] = toupper((unsigned char) e->d_name[i]);
+	return diskmgr_folder_name_ok(out);
+}
+
+static int depth_of(const char *folder_id)
+{
+	int n = 0;
+	for (; *folder_id; folder_id++)
+		n += *folder_id == '/';
 	return n;
 }
 
-int diskmgr_list(dm_image_t *out, int max)
+struct scan {
+	dm_image_t *out;
+	int n, max;
+	dm_folder_t *folders;
+	int nf;
+	int cut;        /* not everything is on the lists */
+};
+
+/* The images in one folder; the folders in it go on the list, and are
+   scanned from there (diskmgr_list()). */
+static void scan_dir(struct scan *s, const char *dir, const char *id)
 {
-	int n = scan_dir(DM_DIR_BUILTIN, out, 0, max);
+	/* (said once for each way of being cut, not at every scan) */
+	static int said_images, said_folders;
+	DIR *d = opendir(dir);
+	if (!d) {
+		ESP_LOGW(TAG, "%s cannot be listed: %s", dir, strerror(errno));
+		s->cut = 1;
+		return;
+	}
+	struct dirent *e;
+	int builtin = strcmp(dir, DM_DIR_BUILTIN) == 0;
+	int depth = depth_of(id);
+	char name[12];
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_type == DT_DIR) {
+			if (builtin || depth >= DM_MAX_DEPTH || !folder_entry(e, name))
+				continue;
+			if (s->nf >= DM_MAX_FOLDERS) {
+				if (!said_folders)
+					ESP_LOGW(TAG, "more than %d folders: the rest, from %s/%s on, "
+						 "is not listed", DM_MAX_FOLDERS, dir, name);
+				said_folders = 1;
+				s->cut = 1;
+				continue;
+			}
+			snprintf(s->folders[s->nf++].id, DM_ID_MAX, "%s/%s", id, name);
+			continue;
+		}
+		if (!is_image_name(e->d_name))
+			continue;   /* (UPLOAD.TMP, the ini file, ...) */
+		if (s->n >= s->max) {
+			if (!said_images)
+				ESP_LOGW(TAG, "more than %d images: the rest, from %s/%s on, "
+					 "is not listed", s->max, dir, e->d_name);
+			said_images = 1;
+			s->cut = 1;
+			continue;       /* (the folders after it are still wanted) */
+		}
+		dm_image_t *im = &s->out[s->n];
+		memset(im, 0, sizeof(*im));
+		if (snprintf(im->path, sizeof(im->path), "%s/%s", dir, e->d_name) >=
+		    (int) sizeof(im->path))
+			continue;
+		if (file_size(im->path, &im->size) != 0) {
+			ESP_LOGW(TAG, "%s: its size cannot be read: %s", im->path, strerror(errno));
+			s->cut = 1;
+			continue;
+		}
+		if (diskmgr_path_to_id(im->path, im->id) != DM_OK)
+			continue;       /* (a name the manager does not take) */
+		strlcpy(im->name, e->d_name, sizeof(im->name));
+		im->builtin = builtin;
+		im->kind = image_kind(im->path, im->size);
+		s->n++;
+	}
+	closedir(d);
+}
+
+int diskmgr_list(dm_image_t *out, int max, dm_folder_t *folders, int *nfolders, int *cut)
+{
+	struct scan s = { .out = out, .max = max, .folders = folders };
+	char path[DM_PATH_MAX];
+	scan_dir(&s, DM_DIR_BUILTIN, "builtin");
 	if (dm_sd) {
-		n = scan_dir(DM_DIR_FLOPPY, out, n, max);
-		n = scan_dir(DM_DIR_HDD, out, n, max);
+		scan_dir(&s, DM_DIR_FLOPPY, "floppy");
+		scan_dir(&s, DM_DIR_HDD, "hdd");
+		/* (the list grows while it is gone through) */
+		for (int i = 0; i < s.nf; i++)
+			if (parse_id(folders[i].id, path, 0) == DM_OK)
+				scan_dir(&s, path, folders[i].id);
 	}
 	xSemaphoreTake(dm_lock, portMAX_DELAY);
-	for (int i = 0; i < n; i++) {
+	for (int i = 0; i < s.n; i++) {
 		out[i].in_use = in_use_locked(out[i].path);
 		out[i].busy = claimed_locked(out[i].path);
 	}
 	xSemaphoreGive(dm_lock);
+	if (nfolders)
+		*nfolders = s.nf;
+	if (cut)
+		*cut = s.cut;
+	return s.n;
+}
+
+/* ---- folders on the card ---- */
+
+#define WORK_MAX (DM_PATH_MAX + 48)
+
+int diskmgr_image_folder_ok(const char *image_path)
+{
+	char parent[DM_PATH_MAX];
+	parent_of(image_path, parent);
+	return is_dir(parent) ? DM_OK : DM_ERR_NOFOLDER;
+}
+
+/* The folders under path (a work buffer of WORK_MAX) that the manager shows,
+   or -1 when one of them cannot be read. */
+static int count_folders(char *path, int depth)
+{
+	size_t len = strlen(path);
+	struct dirent *e;
+	char sub[12];
+	int n = 0;
+	DIR *d = opendir(path);
+	if (!d)
+		return -1;
+	while (n >= 0 && depth < DM_MAX_DEPTH && (e = readdir(d)) != NULL) {
+		if (!folder_entry(e, sub))
+			continue;
+		snprintf(path + len, WORK_MAX - len, "/%s", sub);
+		int below = count_folders(path, depth + 1);
+		path[len] = 0;
+		n = below < 0 ? -1 : n + 1 + below;
+	}
+	closedir(d);
 	return n;
+}
+
+/* An entry of the folder at path, any at all?  -1: it cannot be read. */
+static int has_entries(const char *path)
+{
+	struct dirent *e;
+	int n = 0;
+	DIR *d = opendir(path);
+	if (!d)
+		return -1;
+	while (!n && (e = readdir(d)) != NULL)
+		n = strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0;
+	closedir(d);
+	return n;
+}
+
+/* unlink(), also of a file marked read-only (as a PC can leave one) */
+static int unlink_image(const char *path)
+{
+	char ff_path[160];
+	if (unlink(path) == 0)
+		return 0;
+	if (errno != EACCES || storage_ff_path(path, ff_path, sizeof(ff_path)) != 0)
+		return -1;
+	if (f_chmod(ff_path, 0, AM_RDO) != FR_OK) {
+		errno = EACCES;
+		return -1;
+	}
+	return unlink(path);
+}
+
+int diskmgr_mkdir(const char *id)
+{
+	char path[DM_PATH_MAX], parent[DM_PATH_MAX], work[WORK_MAX];
+	if (!dm_sd)
+		return DM_ERR_NOSD;
+	int err = parse_id(id, path, 0);
+	if (err)
+		return err;
+	if (!strchr(id, '/'))
+		return DM_ERR_EXISTS;   /* (floppy and hdd themselves) */
+	parent_of(path, parent);
+	if (!is_dir(parent))
+		return DM_ERR_NOFOLDER;
+	if (exists(path))
+		return DM_ERR_EXISTS;
+	/* one more than the lists hold would be made and never shown */
+	strlcpy(work, DM_DIR_FLOPPY, sizeof(work));
+	int nf = count_folders(work, 0);
+	strlcpy(work, DM_DIR_HDD, sizeof(work));
+	int nh = count_folders(work, 0);
+	if (nf < 0 || nh < 0)
+		return DM_ERR_IO;
+	if (nf + nh >= DM_MAX_FOLDERS)
+		return DM_ERR_FOLDERS;
+	if (mkdir(path, 0777) != 0) {
+		ESP_LOGE(TAG, "mkdir %s: %s", path, strerror(errno));
+		/* (FatFs says "denied" when the card, or the folder's table, is full) */
+		return errno == ENOSPC || errno == EACCES ? DM_ERR_NOSPACE :
+		       errno == EEXIST ? DM_ERR_EXISTS : DM_ERR_IO;
+	}
+	ESP_LOGI(TAG, "folder %s made", path);
+	return DM_OK;
+}
+
+/* How many folders lie below each other under path (a work buffer of
+   WORK_MAX), counting only those the manager shows, and no more than budget.
+   -1 when one of them cannot be read. */
+static int tree_height(char *path, int budget)
+{
+	size_t len = strlen(path);
+	struct dirent *e;
+	char sub[12];
+	int h = 0;
+	if (budget <= 0)
+		return 0;
+	DIR *d = opendir(path);
+	if (!d) {
+		ESP_LOGE(TAG, "%s cannot be read: %s", path, strerror(errno));
+		return -1;
+	}
+	while (h >= 0 && (e = readdir(d)) != NULL) {
+		if (!folder_entry(e, sub))
+			continue;
+		snprintf(path + len, WORK_MAX - len, "/%s", sub);
+		int below = tree_height(path, budget - 1);
+		path[len] = 0;
+		if (below < 0)
+			h = -1;
+		else if (below + 1 > h)
+			h = below + 1;
+	}
+	closedir(d);
+	return h;
+}
+
+/* Why rmdir() of path failed (errno is its): FatFs's "denied" is a folder
+   with something in it, which the caller names (not_empty), but also one
+   marked read-only. */
+static int rmdir_error(const char *path, int not_empty)
+{
+	int e = errno;
+	if (e == EACCES && has_entries(path) == 1)
+		return not_empty;
+	ESP_LOGE(TAG, "rmdir %s: %s", path, strerror(e));
+	return DM_ERR_IO;
+}
+
+/* The images and folders in path (a work buffer of WORK_MAX; depth: how deep
+   path itself is) are deleted; other files stay, and so do folders the
+   manager does not show, and the folders such things are in: all the rest
+   still goes, and the answer is DM_ERR_FOREIGN.  The caller holds the claim
+   on path. */
+static int remove_tree(char *path, int depth)
+{
+	size_t len = strlen(path);
+	int kept = 0;   /* folders in path that had to stay: the first of its folders */
+	for (;;) {
+		struct dirent *e;
+		char sub[12], next[12] = "";
+		int err = DM_OK, seen = 0;
+		DIR *d = opendir(path);
+		if (!d) {
+			ESP_LOGE(TAG, "%s cannot be read: %s", path, strerror(errno));
+			return DM_ERR_IO;
+		}
+		while (!err && (e = readdir(d)) != NULL) {
+			if (e->d_type == DT_DIR) {
+				/* (a folder that stays keeps its place in the table, so
+				   the ones kept so far are the first `kept` of them) */
+				if (!next[0] && folder_entry(e, sub) && seen++ == kept)
+					strcpy(next, sub);
+				continue;
+			}
+			if (!is_image_name(e->d_name))
+				continue;
+			snprintf(path + len, WORK_MAX - len, "/%s", e->d_name);
+			if (unlink_image(path) != 0) {
+				ESP_LOGE(TAG, "unlink %s: %s", path, strerror(errno));
+				err = DM_ERR_IO;
+			}
+			path[len] = 0;
+		}
+		closedir(d);
+		if (err)
+			return err;
+		if (!next[0])
+			return kept ? DM_ERR_FOREIGN : DM_OK;
+		if (depth >= DM_MAX_DEPTH)
+			return DM_ERR_FOREIGN;  /* (deeper than the lists go: all of them stay) */
+		snprintf(path + len, WORK_MAX - len, "/%s", next);
+		err = remove_tree(path, depth + 1);
+		if (!err && rmdir(path) != 0)
+			err = rmdir_error(path, DM_ERR_FOREIGN);
+		path[len] = 0;
+		if (err == DM_ERR_FOREIGN)
+			kept++;
+		else if (err)
+			return err;
+	}
+}
+
+int diskmgr_rmdir(const char *id, int recursive)
+{
+	char path[DM_PATH_MAX], work[WORK_MAX];
+	if (!dm_sd)
+		return DM_ERR_NOSD;
+	int err = parse_id(id, path, 0);
+	if (err)
+		return err;
+	if (!strchr(id, '/'))
+		return DM_ERR_ARG;      /* (floppy and hdd themselves stay) */
+	if (!is_dir(path))
+		return DM_ERR_NOFOLDER;
+	imgfs_drop(NULL);       /* the web side's mounts, if idle */
+	err = diskmgr_acquire(path);
+	if (err)
+		return err;
+	strlcpy(work, path, sizeof(work));
+	if (recursive)
+		err = remove_tree(work, depth_of(id));
+	if (!err && rmdir(path) != 0) {
+		err = rmdir_error(path, recursive ? DM_ERR_FOREIGN : DM_ERR_NOTEMPTY);
+	}
+	diskmgr_release(path);
+	if (!err)
+		ESP_LOGI(TAG, "folder %s deleted%s", path, recursive ? ", with what was in it" : "");
+	return err;
+}
+
+int diskmgr_move(const char *from_id, const char *to_id)
+{
+	char from[DM_PATH_MAX], to[DM_PATH_MAX], parent[DM_PATH_MAX], work[WORK_MAX];
+	size_t n = strlen(from_id);
+	/* (folders have no dot in their names) */
+	int image = n > 4 && strcasecmp(from_id + n - 4, ".IMG") == 0;
+	int64_t size;
+	if (strncmp(from_id, "builtin", 7) == 0 || strncmp(to_id, "builtin", 7) == 0)
+		return DM_ERR_READONLY;
+	if (!dm_sd)
+		return DM_ERR_NOSD;
+	int err = parse_id(from_id, from, image);
+	if (!err)
+		err = parse_id(to_id, to, image);
+	if (err)
+		return err;
+	if (!image && (!strchr(from_id, '/') || !strchr(to_id, '/')))
+		return DM_ERR_ARG;      /* (floppy and hdd themselves stay) */
+	if (under(from, DM_DIR_FLOPPY) != under(to, DM_DIR_FLOPPY))
+		return DM_ERR_CROSS;
+	if (image) {
+		if (file_size(from, &size) != 0) {
+			if (errno == ENOENT)
+				return DM_ERR_NOTFOUND;
+			ESP_LOGE(TAG, "%s: %s", from, strerror(errno));
+			return DM_ERR_IO;
+		}
+	} else if (!is_dir(from)) {
+		return DM_ERR_NOFOLDER;
+	}
+	if (strcasecmp(from, to) == 0)
+		return DM_OK;
+	if (!image && under(to, from))
+		return DM_ERR_CROSS;
+	if (exists(to))
+		return DM_ERR_EXISTS;
+	parent_of(to, parent);
+	if (!is_dir(parent))
+		return DM_ERR_NOFOLDER;
+	if (!image) {
+		/* what is in it must not sink out of sight */
+		strlcpy(work, from, sizeof(work));
+		int height = tree_height(work, DM_MAX_DEPTH);
+		if (height < 0)
+			return DM_ERR_IO;
+		if (depth_of(to_id) + height > DM_MAX_DEPTH)
+			return DM_ERR_DEPTH;
+	}
+	imgfs_drop(image ? from : NULL);
+	err = diskmgr_acquire(from);
+	if (err)
+		return err;
+	/* the place it goes to as well: a folder being deleted, a name an upload
+	   or a create is about to take */
+	err = diskmgr_acquire(to);
+	if (err) {
+		diskmgr_release(from);
+		return err;
+	}
+	if (rename(from, to) != 0) {
+		ESP_LOGE(TAG, "rename %s to %s: %s", from, to, strerror(errno));
+		/* (FatFs says "denied" when the folder it goes to cannot grow) */
+		err = errno == EEXIST ? DM_ERR_EXISTS :
+		      errno == ENOSPC || errno == EACCES ? DM_ERR_NOSPACE : DM_ERR_IO;
+	} else {
+		ESP_LOGI(TAG, "%s is now %s", from, to);
+	}
+	diskmgr_release(to);
+	diskmgr_release(from);
+	return err;
 }
 
 /* ---- NVS ---- */
@@ -939,10 +1392,10 @@ int diskmgr_hd_size_ok(int size_mb)
 	return 0;
 }
 
-int diskmgr_create_hd(const char *name, int size_mb, int bootable)
+int diskmgr_create_hd(const char *folder, const char *name, int size_mb, int bootable)
 {
 	struct create_args *a;
-	int64_t sz;
+	char dir[DM_PATH_MAX];
 	uint64_t total, free_bytes;
 
 	if (!dm_sd)
@@ -956,17 +1409,26 @@ int diskmgr_create_hd(const char *name, int size_mb, int bootable)
 	/* (by the size asked for, as the menus say it: "4 GB and more need
 	   exFAT", though whole cylinders make that image 16 KB less than 4 GB) */
 	int err = diskmgr_size_err((int64_t) size_mb * 1024 * 1024);
+	if (!err)
+		err = parse_id(folder ? folder : "hdd", dir, 0);
 	if (err)
 		return err;
+	if (strcmp(dir, DM_DIR_HDD) != 0 && !under(dir, DM_DIR_HDD))
+		return DM_ERR_CROSS;
+	if (!is_dir(dir))
+		return DM_ERR_NOFOLDER;
 	a = calloc(1, sizeof(*a));
 	if (!a)
 		return DM_ERR_NOMEM;
-	snprintf(a->path, sizeof(a->path), "%s/%s", DM_DIR_HDD, name);
+	if (snprintf(a->path, sizeof(a->path), "%s/%s", dir, name) >= (int) sizeof(a->path)) {
+		free(a);
+		return DM_ERR_ARG;
+	}
 	/* whole cylinders of 16 heads x 63 sectors, what the emulated drive reports */
 	a->sectors = (uint32_t) ((int64_t) size_mb * 1024 * 1024 / 512 / 1008) * 1008;
 	a->bootable = bootable;
 	a->fat32 = size_mb > MKFAT16_MAX_MB;
-	if (file_size(a->path, &sz) == 0) {
+	if (exists(a->path)) {
 		free(a);
 		return DM_ERR_EXISTS;
 	}

@@ -12,7 +12,13 @@
 
 #define DM_PATH_MAX 96
 #define DM_NAME_MAX 40
-#define DM_MAX_IMAGES 96
+#define DM_ID_MAX 80
+#define DM_MAX_IMAGES 160
+/* Folders in /sdcard/FLOPPY and /sdcard/HDD: this many below each other, and
+   this many in all.  Their names are 1 to 8 characters and have no dot, so
+   the deepest image's path is 63 characters. */
+#define DM_MAX_DEPTH 4
+#define DM_MAX_FOLDERS 64
 
 enum { DM_A, DM_B, DM_C, DM_D, DM_NDRIVES };
 enum { DM_FLOPPY, DM_HD };
@@ -38,6 +44,13 @@ enum {
 	DM_ERR_NOMEM,
 	DM_ERR_TOOBIG,    /* an image past the emulated drive's 28-bit sector numbers (128 GB) */
 	DM_ERR_FAT32CARD, /* an image of 4 GB or more on a card that is not exFAT */
+	DM_ERR_FOLDERNAME,/* not a folder's name */
+	DM_ERR_NOFOLDER,  /* the folder is not there */
+	DM_ERR_DEPTH,     /* folders more than DM_MAX_DEPTH below each other */
+	DM_ERR_NOTEMPTY,  /* a folder with something in it */
+	DM_ERR_FOREIGN,   /* a folder with files in it that are not images: not deleted */
+	DM_ERR_CROSS,     /* a move between FLOPPY and HDD, or into the folder itself */
+	DM_ERR_FOLDERS,   /* DM_MAX_FOLDERS folders are there: no more */
 };
 
 /* the SD card */
@@ -53,15 +66,19 @@ enum {
 #define DM_DIR_BUILTIN "/spiflash"
 
 typedef struct {
-	char path[DM_PATH_MAX];   /* "/sdcard/HDD/GAMES.IMG" */
-	char id[DM_NAME_MAX + 8]; /* "hdd/GAMES.IMG" */
-	char name[DM_NAME_MAX];
+	char path[DM_PATH_MAX];   /* "/sdcard/HDD/DOS/GAMES.IMG" */
+	char id[DM_ID_MAX];       /* "hdd/DOS/GAMES.IMG" */
+	char name[DM_NAME_MAX];   /* "GAMES.IMG" */
 	int64_t size;
 	uint8_t kind;             /* DM_FLOPPY, DM_HD */
 	uint8_t builtin;
 	char in_use;              /* 'a'..'d', or 0 */
 	uint8_t busy;
 } dm_image_t;
+
+typedef struct {
+	char id[DM_ID_MAX];       /* "hdd/DOS", "floppy/GAMES/RPG" */
+} dm_folder_t;
 
 typedef struct {
 	int active;        /* running now */
@@ -93,7 +110,12 @@ int diskmgr_drive_fixed(int drive);
 /* 'a'..'d' when the image is in a drive, else 0 */
 char diskmgr_in_use(const char *path);
 
-int diskmgr_list(dm_image_t *out, int max);
+/* The images, and the folders on the card (DM_MAX_FOLDERS of them: the
+   list is also what the search works from).  Returns the number of images;
+   an image's folder is its id without the last part.
+   *cut (if not NULL) is set when the lists are not everything on the card:
+   more images or folders than fit, or a folder that could not be read. */
+int diskmgr_list(dm_image_t *out, int max, dm_folder_t *folders, int *nfolders, int *cut);
 int diskmgr_sd_present(void);                  /* a card, and we can read it */
 int diskmgr_sd_state(void);                    /* DM_SD_... */
 /* The card's file system.  exFAT is the one to have: FAT32 holds no file of
@@ -124,14 +146,31 @@ int diskmgr_sd_format(int fs);
 const char *diskmgr_sd_error(void);
 int diskmgr_sd_space(uint64_t *total, uint64_t *free_bytes);
 
-/* An image's id ("hdd/GAMES.IMG") and its path. */
+/* An image's id ("hdd/GAMES.IMG", "hdd/DOS/GAMES.IMG") and its path. */
 int diskmgr_id_to_path(const char *id, char *path /* DM_PATH_MAX */);
-int diskmgr_path_to_id(const char *path, char *id /* DM_NAME_MAX + 8 */);
+int diskmgr_path_to_id(const char *path, char *id /* DM_ID_MAX */);
 int diskmgr_is_builtin(const char *path);
 /* "GAME.EXE": upper-case 8.3, nothing DOS would not take */
 int diskmgr_name_ok(const char *name);
 /* "GAMES.IMG": the same, ending in .IMG (only those are listed) */
 int diskmgr_image_name_ok(const char *name);
+/* "GAMES": the same, without a dot (a folder on the card) */
+int diskmgr_folder_name_ok(const char *name);
+
+/* Folders on the card.  A folder's id is "floppy" or "hdd" (the top ones,
+   which are always there) and the folders below, "hdd/DOS/GAMES". */
+int diskmgr_folder_path(const char *id, char *path /* DM_PATH_MAX */);
+/* DM_OK when the folder an image's path lies in is there, else DM_ERR_NOFOLDER */
+int diskmgr_image_folder_ok(const char *image_path);
+int diskmgr_mkdir(const char *id);
+/* An empty folder; with recursive, the images and folders in it too (never
+   while one of them is in a drive or busy; files that are not images stay,
+   and the folder with them: DM_ERR_FOREIGN). */
+int diskmgr_rmdir(const char *id, int recursive);
+/* Rename or move an image ("floppy/A.IMG" to "floppy/GAMES/B.IMG") or a
+   folder with all that is in it ("hdd/DOS" to "hdd/OLD/DOS").  Never from
+   floppy to hdd or back, never onto something that is there. */
+int diskmgr_move(const char *from_id, const char *to_id);
 
 /* The claim of a task that reads or writes an image file: it fails when the
    image is in a drive or claimed already, and while it is held the image
@@ -140,9 +179,10 @@ int diskmgr_acquire(const char *path);
 void diskmgr_release(const char *path);
 
 /* New hard disk image in /sdcard/HDD, made by a task of its own. */
-/* size_mb: 32 to 32768; FAT16 inside to 2048, FAT32 above.  DM_ERR_FAT32CARD
+/* folder: "hdd", "hdd/DOS" (NULL: "hdd").
+   size_mb: 32 to 32768; FAT16 inside to 2048, FAT32 above.  DM_ERR_FAT32CARD
    for 4096 and up on a card that is not exFAT. */
-int diskmgr_create_hd(const char *name, int size_mb, int bootable);
+int diskmgr_create_hd(const char *folder, const char *name, int size_mb, int bootable);
 int diskmgr_hd_size_ok(int size_mb);       /* one of diskmgr_hd_sizes_mb */
 void diskmgr_job(dm_job_t *out);
 void diskmgr_request_overlay(void);

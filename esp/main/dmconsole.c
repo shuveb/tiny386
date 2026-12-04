@@ -124,13 +124,23 @@ static void cmd_state(void)
 	char path[DM_PATH_MAX], ip[16] = "";
 	dm_job_t job;
 	static dm_image_t *list;
+	static dm_folder_t *folders;
+	int nfolders = 0, cut = 0;
 	if (!list)
 		list = heap_caps_malloc(sizeof(dm_image_t) * DM_MAX_IMAGES, MALLOC_CAP_SPIRAM);
+	if (!folders)
+		folders = heap_caps_malloc(sizeof(dm_folder_t) * DM_MAX_FOLDERS, MALLOC_CAP_SPIRAM);
 	for (int i = 0; i < DM_NDRIVES; i++) {
 		diskmgr_drive_path(i, path);
 		printf("dm: %c: %s\n", 'A' + i, path[0] ? path : "(empty)");
 	}
-	int n = list ? diskmgr_list(list, DM_MAX_IMAGES) : 0;
+	if (!list || !folders)
+		printf("dm: no memory for the list of images\n");
+	int n = list && folders ? diskmgr_list(list, DM_MAX_IMAGES, folders, &nfolders, &cut) : 0;
+	if (cut)
+		printf("dm: the list is cut: not everything on the card is on it\n");
+	for (int i = 0; i < nfolders; i++)
+		printf("dm: folder %s\n", folders[i].id);
 	for (int i = 0; i < n; i++)
 		printf("dm: image %s %s %lld%s%s\n", list[i].id, list[i].kind == DM_FLOPPY ? "floppy" : "hd",
 		       (long long) list[i].size, list[i].in_use ? " in-use" : "", list[i].busy ? " busy" : "");
@@ -190,7 +200,19 @@ static void run(char *line)
 		err = b && strcmp(b, "fat32") == 0 ? diskmgr_sd_format(DM_FS_FAT32) :
 			!b || strcmp(b, "exfat") == 0 ? diskmgr_sd_format(DM_FS_EXFAT) : DM_ERR_ARG;
 	} else if (strcmp(cmd, "create") == 0 && a && b && c) {
-		err = diskmgr_create_hd(a, atoi(b), strcmp(c, "freedos") == 0);
+		/* "dm create GAMES.IMG 64 empty", or "dm create DOS/GAMES.IMG ..."
+		   for one in the folder hdd/DOS */
+		char folder[DM_ID_MAX] = "hdd";
+		char *name = strrchr(a, '/');
+		if (name)
+			snprintf(folder, sizeof(folder), "hdd/%.*s", (int) (name - a), a);
+		err = diskmgr_create_hd(folder, name ? name + 1 : a, atoi(b), strcmp(c, "freedos") == 0);
+	} else if (strcmp(cmd, "mkdir") == 0 && a) {
+		err = diskmgr_mkdir(a);                 /* dm mkdir hdd/DOS */
+	} else if (strcmp(cmd, "rmdir") == 0 && a) {
+		err = diskmgr_rmdir(a, 0);              /* an empty one */
+	} else if (strcmp(cmd, "move") == 0 && a && b) {
+		err = diskmgr_move(a, b);               /* dm move hdd/A.IMG hdd/DOS/A.IMG */
 	}
 	printf("dm: %s\n", err ? diskmgr_strerror(err) : "ok");
 }
@@ -222,7 +244,9 @@ static void console_task(void *arg)
 
 void dmconsole_start(void)
 {
-	if (xTaskCreatePinnedToCoreWithCaps(console_task, "dmconsole", 3072, NULL, 2, NULL, 0,
+	/* (mkdir, rmdir and move work on the card from this task: FatFs with long
+	   names needs about 3 KB of stack below them; 3072 overflowed in dm move) */
+	if (xTaskCreatePinnedToCoreWithCaps(console_task, "dmconsole", 6144, NULL, 2, NULL, 0,
 					    SLOW_TASK_STACK_CAPS) != pdPASS)
 		printf("dmconsole: no memory, the dm commands are not there\n");
 }

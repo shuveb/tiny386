@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  CircleAlert, CircleCheck, CornerLeftUp, Download, File as FileIcon, Folder, FolderPlus, Lock, RefreshCw,
-  Trash2, Upload as UploadIcon, X,
+  CircleAlert, CircleCheck, CornerLeftUp, Download, File as FileIcon, Folder, FolderInput, FolderPlus, Lock, Pencil,
+  RefreshCw, Trash2, Upload as UploadIcon, X,
 } from "lucide-react";
 import { ApiError, api, joinPath, upload, urls, type FsEntry, type FsListing, type Upload } from "@/lib/api";
 import { useBoard, useDriveActions } from "@/lib/board";
 import { useConfirm } from "@/lib/confirm";
 import { formatSize, formatTime } from "@/lib/format";
-import { kindLabel } from "@/lib/labels";
+import { kindLabel, subFolder } from "@/lib/labels";
 import { nameError, proposeName } from "@/lib/names";
 import { browseHref, navigate } from "@/lib/route";
 import { toast, toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
+import { BatchError, Check, MoveDialog, forEach } from "@/components/MoveDialog";
+import { NameDialog } from "@/components/NameDialog";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -25,94 +27,6 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-
-// ---- New folder --------------------------------------------------------------
-
-function NewFolderDialog({
-  open, image, path, entries, onClose, onDone,
-}: {
-  open: boolean;
-  image: string;
-  path: string;
-  entries: FsEntry[];
-  onClose: () => void;
-  onDone: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (open) {
-      setName("");
-      setError(null);
-      setSending(false);
-    }
-  }, [open]);
-
-  const err = name ? (nameError(name) ?? (entries.some((e) => e.name === name) ? `${name} already exists` : null)) : null;
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name || err) return;
-    setSending(true);
-    setError(null);
-    try {
-      await api.mkdir(image, joinPath(path, name));
-      toast("success", `Folder ${name} made`);
-      onDone();
-      onClose();
-    } catch (e2) {
-      setError((e2 as Error).message);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>New folder</DialogTitle>
-          <DialogDescription>
-            In <span className="font-mono">{path}</span>. DOS names: up to 8 characters, a dot and up to 3 more.
-          </DialogDescription>
-        </DialogHeader>
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="dir-name">Name</Label>
-            <Input
-              id="dir-name"
-              value={name}
-              autoFocus
-              maxLength={12}
-              spellCheck={false}
-              autoComplete="off"
-              aria-invalid={!!err}
-              className="font-mono"
-              onChange={(e) => setName(e.target.value.toUpperCase())}
-            />
-            {err && <p className="text-xs text-destructive">{err}</p>}
-          </div>
-          {error && (
-            <Alert variant="destructive">
-              <CircleAlert />
-              <div>{error}</div>
-            </Alert>
-          )}
-          <DialogFooter>
-            <Button variant="outline" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!name || !!err || sending}>
-              <FolderPlus /> Make folder
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 // ---- Upload files ------------------------------------------------------------
 
@@ -204,6 +118,15 @@ function UploadFilesDialog({
       onClose();
     }
   };
+
+  // Leaving the page stops the uploads: nothing would show them or could cancel them.
+  useEffect(
+    () => () => {
+      stop.current = true;
+      current.current?.cancel();
+    },
+    [],
+  );
 
   const close = () => {
     stop.current = true;
@@ -328,7 +251,18 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [queue, setQueue] = useState<File[] | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [renaming, setRenaming] = useState<FsEntry | null>(null);
+  const [working, setWorking] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  // Another folder: the selection and the dialogs were about the one before.
+  useEffect(() => {
+    setPicked(new Set());
+    setRenaming(null);
+    setMoveOpen(false);
+  }, [imageId, path]);
 
   const reload = useCallback(() => setReloadKey((k) => k + 1), []);
   const known = image !== null;
@@ -411,6 +345,62 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
     }
   };
 
+  const chosen = entries.filter((e) => picked.has(e.name));
+  const toggle = (name: string, on: boolean) =>
+    setPicked((old) => {
+      const next = new Set(old);
+      if (on) next.add(name);
+      else next.delete(name);
+      return next;
+    });
+  const plural = (n: number) => (n === 1 ? "1 item" : `${n} items`);
+
+  const delChosen = async () => {
+    if (!imageId) return;
+    const dirs = chosen.filter((e) => e.dir).length;
+    const ok = await confirm({
+      title: `Delete ${plural(chosen.length)}?`,
+      description:
+        `${chosen.map((e) => e.name).join(", ")}: deleted from ${image?.name}` +
+        (dirs ? `, ${dirs === 1 ? "the folder" : "the folders"} with everything inside` : "") +
+        ". This cannot be undone.",
+      confirmText: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    setWorking(true);
+    try {
+      const done = await forEach(chosen, (e) => e.name, (e) => api.deleteFile(imageId, joinPath(path, e.name), e.dir));
+      toast("success", `${plural(done)} deleted`);
+      setPicked(new Set());
+    } catch (err) {
+      if (err instanceof BatchError && err.done) toast("success", `${plural(err.done)} deleted`);
+      toastError(err);
+    } finally {
+      setWorking(false);
+      reload();
+      void refresh();
+    }
+  };
+
+  const moveChosen = async (place: string[]) => {
+    if (!imageId) return;
+    const to = "/" + place.join("/");
+    try {
+      const done = await forEach(chosen, (e) => e.name, (e) =>
+        api.renameFile(imageId, joinPath(path, e.name), joinPath(to, e.name)),
+      );
+      toast("success", `${plural(done)} moved to ${to}`);
+      setPicked(new Set());
+    } catch (e) {
+      // what could be moved is moved: the dialog stays, with the rest
+      if (e instanceof BatchError && e.done) toast("success", `${plural(e.done)} moved to ${to}`);
+      throw e;
+    } finally {
+      reload();
+    }
+  };
+
   const addFiles = (files: File[]) => {
     if (files.length) setQueue(files);
   };
@@ -428,6 +418,7 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
   const disks = state.images.filter((im) => im.kind === "hd");
   const option = (im: (typeof state.images)[number]) => (
     <option key={im.id} value={im.id}>
+      {subFolder(im) ? `${subFolder(im)}/` : ""}
       {im.name}
       {im.builtin ? " (built-in)" : ""}
       {im.in_use ? ` — in ${im.in_use.toUpperCase()}:` : ""}
@@ -542,6 +533,22 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
             </div>
           </div>
 
+          {chosen.length > 0 && canModify && (
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary bg-card px-3 py-1.5 text-sm" data-testid="selection">
+              <span className="font-medium">{chosen.length} selected</span>
+              <span className="flex-1" />
+              <Button variant="outline" size="sm" disabled={working} onClick={() => setMoveOpen(true)}>
+                <FolderInput /> Move to…
+              </Button>
+              <Button variant="outline" size="sm" disabled={working} className="hover:text-destructive" onClick={() => void delChosen()}>
+                <Trash2 /> Delete
+              </Button>
+              <Button variant="ghost" size="icon" aria-label="Clear the selection" title="Clear the selection" onClick={() => setPicked(new Set())}>
+                <X />
+              </Button>
+            </div>
+          )}
+
           {error ? (
             <Alert variant="destructive" data-testid="fs-error">
               <CircleAlert />
@@ -576,6 +583,16 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
               <Table>
                 <TableHeader>
                   <TableRow className="hover:bg-transparent">
+                    {canModify && (
+                      <TableHead className="w-8 pr-0">
+                        <Check
+                          aria-label="Select all"
+                          checked={entries.length > 0 && chosen.length === entries.length}
+                          disabled={entries.length === 0}
+                          onChange={(e) => setPicked(new Set(e.target.checked ? entries.map((x) => x.name) : []))}
+                        />
+                      </TableHead>
+                    )}
                     <TableHead>Name</TableHead>
                     <TableHead className="text-right">Size</TableHead>
                     <TableHead className="hidden sm:table-cell">Changed</TableHead>
@@ -587,7 +604,7 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
                 <TableBody>
                   {path !== "/" && (
                     <TableRow>
-                      <TableCell colSpan={4}>
+                      <TableCell colSpan={canModify ? 5 : 4}>
                         <a href={browseHref(image.id, parentPath)} className="flex items-center gap-2 font-mono text-muted-foreground hover:text-foreground">
                           <CornerLeftUp className="size-4" /> ..
                         </a>
@@ -598,6 +615,11 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
                     const p = joinPath(path, e.name);
                     return (
                       <TableRow key={e.name} data-testid={`entry-${e.name}`}>
+                        {canModify && (
+                          <TableCell className="w-8 pr-0">
+                            <Check aria-label={`Select ${e.name}`} checked={picked.has(e.name)} onChange={(ev) => toggle(e.name, ev.target.checked)} />
+                          </TableCell>
+                        )}
                         <TableCell>
                           {e.dir ? (
                             <a href={browseHref(image.id, p)} className="flex items-center gap-2 font-mono font-medium hover:underline">
@@ -626,6 +648,11 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
                               </Button>
                             )}
                             {canModify && (
+                              <Button variant="ghost" size="icon" title="Rename" aria-label={`Rename ${e.name}`} onClick={() => setRenaming(e)}>
+                                <Pencil />
+                              </Button>
+                            )}
+                            {canModify && (
                               <Button
                                 variant="ghost"
                                 size="icon"
@@ -644,14 +671,14 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
                   })}
                   {listing?.truncated && (
                     <TableRow className="hover:bg-transparent" data-testid="fs-truncated">
-                      <TableCell colSpan={4} className="py-3 text-center text-xs text-warning-foreground">
+                      <TableCell colSpan={canModify ? 5 : 4} className="py-3 text-center text-xs text-warning-foreground">
                         This folder has more entries than the board lists at once; the rest is not shown.
                       </TableCell>
                     </TableRow>
                   )}
                   {entries.length === 0 && (
                     <TableRow className="hover:bg-transparent">
-                      <TableCell colSpan={4} className="py-8 text-center text-muted-foreground">
+                      <TableCell colSpan={canModify ? 5 : 4} className="py-8 text-center text-muted-foreground">
                         This folder is empty.
                       </TableCell>
                     </TableRow>
@@ -668,13 +695,56 @@ export default function BrowsePage({ image: imageId, path }: { image: string | n
 
           {listing && canModify && (
             <>
-              <NewFolderDialog
+              <NameDialog
                 open={mkdirOpen}
-                image={image.id}
-                path={path}
-                entries={listing.entries}
+                title="New folder"
+                description={
+                  <>
+                    In <span className="font-mono">{path}</span>. DOS names: up to 8 characters, a dot and up to 3 more.
+                  </>
+                }
+                submitLabel="Make folder"
+                icon={<FolderPlus />}
+                validate={(name) => nameError(name) ?? (listing.entries.some((e) => e.name === name) ? `${name} already exists` : null)}
+                onSubmit={async (name) => {
+                  await api.mkdir(image.id, joinPath(path, name));
+                  toast("success", `Folder ${name} made`);
+                  reload();
+                }}
                 onClose={() => setMkdirOpen(false)}
-                onDone={reload}
+              />
+              <NameDialog
+                open={renaming !== null}
+                title={`Rename ${renaming?.name ?? ""}`}
+                description="A DOS name: up to 8 characters, a dot and up to 3 more."
+                initial={renaming?.name ?? ""}
+                submitLabel="Rename"
+                icon={<Pencil />}
+                validate={(name) => nameError(name) ?? (listing.entries.some((e) => e.name === name) ? `${name} already exists` : null)}
+                onSubmit={async (name) => {
+                  if (!renaming) return;
+                  try {
+                    await api.renameFile(image.id, joinPath(path, renaming.name), joinPath(path, name));
+                    toast("success", `${renaming.name} is now ${name}`);
+                  } finally {
+                    reload();
+                  }
+                }}
+                onClose={() => setRenaming(null)}
+              />
+              <MoveDialog
+                open={moveOpen}
+                what={chosen.length === 1 ? chosen[0].name : plural(chosen.length)}
+                rootLabel={image.name}
+                start={parts}
+                list={async (place) => (await api.list(image.id, "/" + place.join("/"))).entries.filter((e) => e.dir).map((e) => e.name)}
+                blocked={(place) =>
+                  place.length === parts.length + 1 &&
+                  place.slice(0, -1).join("/") === parts.join("/") &&
+                  chosen.some((e) => e.dir && e.name === place[place.length - 1])
+                }
+                onMove={moveChosen}
+                onClose={() => setMoveOpen(false)}
               />
               <UploadFilesDialog
                 files={queue}

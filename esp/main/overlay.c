@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -69,7 +70,9 @@ static SemaphoreHandle_t ov_vga_mutex;
 static volatile int ov_open;
 static uint8_t key_down[256 / 8], key_swallowed[256 / 8];
 static dm_image_t *ov_images;
-static int ov_nimages;
+static dm_folder_t *ov_folders;
+static int ov_nimages, ov_nfolders;
+static int ov_cut;      /* the lists are not everything on the card */
 static int ov_shift;
 
 int overlay_is_open(void)
@@ -295,7 +298,7 @@ static void fmt_size(int64_t size, char *out, size_t n)
 /* "GAMES.IMG  (SD card)" for a path */
 static void describe(const char *path, char *out, size_t n)
 {
-	char id[DM_NAME_MAX + 8];
+	char id[DM_ID_MAX];
 	if (!path[0])
 		snprintf(out, n, "-- empty --");
 	else if (diskmgr_path_to_id(path, id) != DM_OK)
@@ -343,36 +346,125 @@ static int confirm(const char *title, const char *l1, const char *l2)
 	}
 }
 
+/*
+ * The image picker goes through the card's folders.  A place is "" (the
+ * top: the built-in images and what lies in FLOPPY or HDD itself) or a
+ * folder's id ("hdd/DOS").  What it shows there, in pick_idx: the way out
+ * (PICK_EMPTY at the top, PICK_UP in a folder), the folders (PICK_FOLDER +
+ * their index), the images (their index).
+ */
+#define PICK_EMPTY (-1)
+#define PICK_UP (-2)
+#define PICK_FOLDER 10000
+static int pick_idx[DM_MAX_IMAGES + DM_MAX_FOLDERS + 1];
+
+/* the place an image or a folder is in */
+static void pick_parent(const char *id, char *out /* DM_ID_MAX */)
+{
+	strlcpy(out, id, DM_ID_MAX);
+	char *slash = strrchr(out, '/');
+	if (slash)
+		*slash = 0;
+	if (!strchr(out, '/'))
+		out[0] = 0;     /* "floppy", "hdd", "builtin": the top */
+}
+
+static const char *pick_name(int i)
+{
+	const char *id = i >= PICK_FOLDER ? ov_folders[i - PICK_FOLDER].id : ov_images[i].id;
+	return strrchr(id, '/') + 1;
+}
+
+static void pick_sort(int *idx, int n)
+{
+	for (int i = 1; i < n; i++) {
+		int v = idx[i], j = i;
+		for (; j > 0 && strcasecmp(pick_name(idx[j - 1]), pick_name(v)) > 0; j--)
+			idx[j] = idx[j - 1];
+		idx[j] = v;
+	}
+}
+
+static int pick_fill(int kind, const char *where)
+{
+	const char *top = kind == DM_FLOPPY ? "floppy/" : "hdd/";
+	char parent[DM_ID_MAX];
+	int n = 0, first;
+	pick_idx[n++] = where[0] ? PICK_UP : PICK_EMPTY;
+	first = n;
+	for (int i = 0; i < ov_nfolders; i++) {
+		if (strncmp(ov_folders[i].id, top, strlen(top)) != 0)
+			continue;
+		pick_parent(ov_folders[i].id, parent);
+		if (strcmp(parent, where) == 0)
+			pick_idx[n++] = PICK_FOLDER + i;
+	}
+	pick_sort(pick_idx + first, n - first);
+	first = n;
+	for (int i = 0; i < ov_nimages; i++) {
+		if (ov_images[i].kind != kind)
+			continue;
+		pick_parent(ov_images[i].id, parent);
+		if (strcmp(parent, where) == 0)
+			pick_idx[n++] = i;
+	}
+	pick_sort(pick_idx + first, n - first);
+	return n;
+}
+
 /* An image for a drive.  1: the drive was changed (a hard disk: the PC resets) */
 static int pick_image(int drive)
 {
 	int kind = drive < DM_C ? DM_FLOPPY : DM_HD;
-	int idx[DM_MAX_IMAGES + 1], n = 0, sel = 0, top = 0;
-	char cur[DM_PATH_MAX], title[40], text[COLS], size[16];
-	const int visible = ROWS - 6;
+	int n, sel = 0, top = 0;
+	char cur[DM_PATH_MAX], title[40], text[DM_ID_MAX + 16], size[16];
+	char where[DM_ID_MAX] = "", from[DM_ID_MAX];
+	const int visible = ROWS - 7;
 
-	ov_nimages = diskmgr_list(ov_images, DM_MAX_IMAGES);
+	ov_nimages = diskmgr_list(ov_images, DM_MAX_IMAGES, ov_folders, &ov_nfolders, &ov_cut);
 	diskmgr_drive_path(drive, cur);
-	idx[n++] = -1;      /* empty */
-	for (int i = 0; i < ov_nimages; i++) {
-		if (ov_images[i].kind != kind)
-			continue;
-		if (strcasecmp(ov_images[i].path, cur) == 0)
-			sel = n;
-		idx[n++] = i;
-	}
+	/* it opens where the drive's image is, on that image */
+	for (int i = 0; i < ov_nimages; i++)
+		if (ov_images[i].kind == kind && strcasecmp(ov_images[i].path, cur) == 0)
+			pick_parent(ov_images[i].id, where);
+	n = pick_fill(kind, where);
+	for (int i = 0; i < n; i++)
+		if (pick_idx[i] >= 0 && pick_idx[i] < PICK_FOLDER &&
+		    strcasecmp(ov_images[pick_idx[i]].path, cur) == 0)
+			sel = i;
 	snprintf(title, sizeof(title), "Image for drive %c:", 'A' + drive);
 	for (;;) {
 		if (sel < top)
 			top = sel;
 		if (sel >= top + visible)
 			top = sel - visible + 1;
-		frame(title, "Up/Down move   Enter select   Esc back");
+		frame(title, where[0] ? "Up/Down move   Enter select   Backspace folder up   Esc back"
+		      : "Up/Down move   Enter select   Esc back");
+		if (where[0]) {
+			/* "hdd/DOS/GAMES" as DOS would write it */
+			snprintf(text, sizeof(text), "SD card: %s", where);
+			for (char *p = text + 9; *p; p++)
+				*p = *p == '/' ? '\\' : toupper((unsigned char) *p);
+			put(2, 3, C_TITLE, text);
+		} else if (ov_cut) {
+			put(2, 3, C_TITLE, "Too many images or folders on the card: not all are listed");
+		} else {
+			put(2, 3, C_TITLE, kind == DM_FLOPPY ? "Built-in images, and FLOPPY on the SD card"
+			    : "Built-in images, and HDD on the SD card");
+		}
 		for (int r = 0; r < visible && top + r < n; r++) {
-			int i = idx[top + r];
+			int i = pick_idx[top + r];
 			int color = top + r == sel ? C_SEL : C_TEXT;
-			if (i < 0) {
-				line(2 + r, color, " -- empty --");
+			if (i == PICK_EMPTY) {
+				line(3 + r, color, " -- empty --");
+				continue;
+			}
+			if (i == PICK_UP) {
+				line(3 + r, color, " ..             <UP>");
+				continue;
+			}
+			if (i >= PICK_FOLDER) {
+				line(3 + r, color, " %-14.14s <DIR>", pick_name(i));
 				continue;
 			}
 			dm_image_t *im = &ov_images[i];
@@ -386,15 +478,18 @@ static int pick_image(int drive)
 				strlcat(text, "  busy", sizeof(text));
 			if (top + r != sel && (im->busy || (im->in_use && im->in_use != 'a' + drive)))
 				color = C_DIM;
-			line(2 + r, color, "%s", text);
+			line(3 + r, color, "%s", text);
 		}
-		if (n == 1)
-			put(4, 4, C_DIM, drive < DM_C ? "No floppy images. Put them in FLOPPY on the SD card"
+		if (n == 1 && where[0])
+			put(5, 4, C_DIM, "Nothing in this folder.");
+		else if (n == 1)
+			put(5, 4, C_DIM, drive < DM_C ? "No floppy images. Put them in FLOPPY on the SD card"
 				: "No hard disk images. Put them in HDD on the SD card");
 		if (n > visible)
 			putf(ROWS - 3, 4, C_DIM, "%d of %d", sel + 1, n);
 		show();
 		int k = getkey(1000);
+		int enter = k == K_ENTER || k == K_KPENTER;
 		if (k == K_UP && sel > 0)
 			sel--;
 		else if (k == K_DOWN && sel < n - 1)
@@ -409,8 +504,24 @@ static int pick_image(int drive)
 			sel = n - 1;
 		else if (k == K_ESC)
 			return 0;
-		else if (k == K_ENTER || k == K_KPENTER) {
-			const char *path = idx[sel] < 0 ? NULL : ov_images[idx[sel]].path;
+		else if (where[0] && (k == K_BACKSPACE || k == K_LEFT ||
+				      (enter && pick_idx[sel] == PICK_UP))) {
+			/* up, with the bar on the folder left */
+			strlcpy(from, where, sizeof(from));
+			pick_parent(from, where);
+			n = pick_fill(kind, where);
+			sel = top = 0;
+			for (int i = 0; i < n; i++)
+				if (pick_idx[i] >= PICK_FOLDER &&
+				    strcmp(ov_folders[pick_idx[i] - PICK_FOLDER].id, from) == 0)
+					sel = i;
+		} else if ((enter || k == K_RIGHT) && pick_idx[sel] >= PICK_FOLDER) {
+			strlcpy(where, ov_folders[pick_idx[sel] - PICK_FOLDER].id, sizeof(where));
+			n = pick_fill(kind, where);
+			sel = n > 1 ? 1 : 0;
+			top = 0;
+		} else if (enter) {
+			const char *path = pick_idx[sel] < 0 ? NULL : ov_images[pick_idx[sel]].path;
 			if (strcasecmp(path ? path : "", cur) == 0)
 				return 0;       /* as it is */
 			if (kind == DM_HD &&
@@ -526,7 +637,7 @@ static void create_dialog(void)
 				continue;
 			}
 			snprintf(file, sizeof(file), "%s.IMG", name);
-			int err = diskmgr_create_hd(file, mb, kind);
+			int err = diskmgr_create_hd(NULL, file, mb, kind);
 			if (err) {
 				message("Not done", diskmgr_strerror(err), NULL);
 				continue;
@@ -624,7 +735,7 @@ static int main_menu(PC *pc)
 			rows[i] = i == I_FORMAT && !can_format ? -1 : row++;
 		if (rows[sel] < 0)
 			sel = I_CREATE;
-		frame("tiny386 disks", "Up/Down move   Enter select   Esc resume");
+		frame("ESPC386 disks", "Up/Down move   Enter select   Esc resume");
 		for (int d = 0; d < DM_NDRIVES; d++) {
 			diskmgr_drive_path(d, path);
 			describe(path, text, sizeof(text));
@@ -747,11 +858,12 @@ void overlay_init(void *fb)
 	ov_fb = fb;
 	ov_saved = heap_caps_malloc(WIN_W * WIN_H * 2, MALLOC_CAP_SPIRAM);
 	ov_images = heap_caps_malloc(sizeof(dm_image_t) * DM_MAX_IMAGES, MALLOC_CAP_SPIRAM);
+	ov_folders = heap_caps_malloc(sizeof(dm_folder_t) * DM_MAX_FOLDERS, MALLOC_CAP_SPIRAM);
 	ov_ch = heap_caps_malloc(ROWS * COLS, MALLOC_CAP_SPIRAM);
 	ov_col = heap_caps_malloc(ROWS * COLS, MALLOC_CAP_SPIRAM);
 	ov_vga_mutex = xSemaphoreCreateMutex();
 	ov_keys = xQueueCreate(32, sizeof(uint16_t));
-	ov_ready = ov_fb && ov_saved && ov_images && ov_ch && ov_col && ov_vga_mutex && ov_keys;
+	ov_ready = ov_fb && ov_saved && ov_images && ov_folders && ov_ch && ov_col && ov_vga_mutex && ov_keys;
 	if (!ov_ready)
 		ESP_LOGE("overlay", "no memory: Ctrl+Alt+F12 does nothing");
 }

@@ -130,7 +130,7 @@ void eth_start(const eth_config_t *conf)
 {
 	cfg = *conf;
 	if (!cfg.hostname[0])
-		strcpy(cfg.hostname, "tiny386");
+		strcpy(cfg.hostname, "espc386");
 	/* a mistyped address in the ini file: better DHCP than no way in */
 	if (cfg.ip[0] && (!addr_ok(cfg.ip) || (cfg.netmask[0] && !addr_ok(cfg.netmask)) ||
 			  (cfg.gateway[0] && !addr_ok(cfg.gateway)))) {
@@ -186,7 +186,7 @@ void eth_start(const eth_config_t *conf)
 
 	if (mdns_init() == ESP_OK) {
 		mdns_hostname_set(cfg.hostname);
-		mdns_instance_name_set("tiny386 disk manager");
+		mdns_instance_name_set("ESPC386 disk manager");
 		mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
 	} else {
 		ESP_LOGW(TAG, "mDNS did not start: the board has no name on the network");

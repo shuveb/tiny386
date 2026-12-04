@@ -31,7 +31,7 @@
 #include "imgio.h"
 
 #define IO_BUF   (32 * 1024)
-#define JSON_BUF (40 * 1024)
+#define JSON_BUF (64 * 1024)
 #define FS_PATH_MAX 200
 
 static const char *TAG = "web";
@@ -40,6 +40,7 @@ static char *io_buf;
 static char *json;
 static size_t json_len;
 static dm_image_t *images;
+static dm_folder_t *folders;
 
 #ifdef WEB_UI_EMBEDDED
 extern const uint8_t index_html_start[] asm("_binary_index_html_gz_start");
@@ -87,11 +88,13 @@ static esp_err_t send_dm_error(httpd_req_t *req, int err)
 	int status = 500;
 	switch (err) {
 	case DM_ERR_INUSE: case DM_ERR_BUSY: case DM_ERR_EXISTS: case DM_ERR_SDREADABLE:
+	case DM_ERR_NOTEMPTY: case DM_ERR_FOREIGN:
 		status = 409;
 		break;
-	case DM_ERR_NOTFOUND: status = 404; break;
+	case DM_ERR_NOTFOUND: case DM_ERR_NOFOLDER: status = 404; break;
 	case DM_ERR_KIND: case DM_ERR_FIXED: case DM_ERR_NAME: case DM_ERR_ARG:
-	case DM_ERR_NOSD: case DM_ERR_READONLY: status = 400; break;
+	case DM_ERR_NOSD: case DM_ERR_READONLY: case DM_ERR_FOLDERNAME:
+	case DM_ERR_DEPTH: case DM_ERR_CROSS: case DM_ERR_FOLDERS: status = 400; break;
 	case DM_ERR_TOOBIG: case DM_ERR_FAT32CARD: status = 413; break;
 	case DM_ERR_NOSPACE: status = 507; break;
 	}
@@ -181,7 +184,7 @@ static int uri_tail(httpd_req_t *req, const char *prefix, char *out, size_t size
 
 static int query_get(httpd_req_t *req, const char *key, char *out, size_t size)
 {
-	char q[400];
+	static char q[720];     /* (two paths inside an image, URL-encoded) */
 	out[0] = 0;
 	if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
 	    httpd_query_key_value(q, key, out, size) != ESP_OK)
@@ -249,7 +252,8 @@ static int json_get(const char *body, const char *key, char *out, size_t size)
 
 static esp_err_t state_get(httpd_req_t *req)
 {
-	char path[DM_PATH_MAX], id[DM_NAME_MAX + 8], ip[16];
+	char path[DM_PATH_MAX], id[DM_ID_MAX], ip[16];
+	int nfolders = 0;
 	uint64_t total = 0, free_bytes = 0;
 	dm_job_t job;
 
@@ -270,13 +274,19 @@ static esp_err_t state_get(httpd_req_t *req)
 		jprintf(",\"fixed\":%s}", diskmgr_drive_fixed(i) ? "true" : "false");
 	}
 	jprintf("},\"images\":[");
-	int n = diskmgr_list(images, DM_MAX_IMAGES);
+	int cut = 0;
+	int n = diskmgr_list(images, DM_MAX_IMAGES, folders, &nfolders, &cut);
 	for (int i = 0; i < n; i++) {
 		dm_image_t *im = &images[i];
 		jprintf("%s{\"id\":", i ? "," : "");
 		jstr(im->id);
 		jprintf(",\"name\":");
 		jstr(im->name);
+		/* the folder it is in: its id without the name */
+		strlcpy(id, im->id, sizeof(id));
+		*strrchr(id, '/') = 0;
+		jprintf(",\"folder\":");
+		jstr(id);
 		jprintf(",\"dir\":\"%.*s\",\"kind\":\"%s\",\"size\":%lld,\"builtin\":%s,",
 			(int) strcspn(im->id, "/"), im->id,
 			im->kind == DM_FLOPPY ? "floppy" : "hd", (long long) im->size,
@@ -287,12 +297,18 @@ static esp_err_t state_get(httpd_req_t *req)
 			jprintf("\"in_use\":null,");
 		jprintf("\"busy\":%s}", im->busy ? "true" : "false");
 	}
+	jprintf("],\"folders\":[");
+	for (int i = 0; i < nfolders; i++) {
+		jprintf(i ? "," : "");
+		jstr(folders[i].id);
+	}
+	jprintf("],\"folder_depth\":%d,\"truncated\":%s", DM_MAX_DEPTH, cut ? "true" : "false");
 	int sd = diskmgr_sd_present();
 	const char *sd_error = diskmgr_sd_error();
 	if (sd && diskmgr_sd_space(&total, &free_bytes) != 0 && !sd_error[0])
 		sd_error = "The SD card's free space could not be read";
 	static const char *const sd_states[] = { "none", "ok", "unreadable", "formatting" };
-	jprintf("],\"sd\":{\"present\":%s,\"state\":\"%s\",\"error\":", sd ? "true" : "false",
+	jprintf(",\"sd\":{\"present\":%s,\"state\":\"%s\",\"error\":", sd ? "true" : "false",
 		sd_states[diskmgr_sd_state()]);
 	if (sd_error[0])
 		jstr(sd_error);
@@ -330,7 +346,7 @@ static esp_err_t state_get(httpd_req_t *req)
 
 static esp_err_t drive_put(httpd_req_t *req)
 {
-	char body[256], id[DM_NAME_MAX + 8], path[DM_PATH_MAX];
+	char body[256], id[DM_ID_MAX], path[DM_PATH_MAX];
 	const char *p = req->uri + strlen("/api/drive/");
 	int drive = tolower((unsigned char) p[0]) - 'a';
 	if (drive < 0 || drive >= DM_NDRIVES || (p[1] && p[1] != '?'))
@@ -404,7 +420,7 @@ static esp_err_t sd_format_post(httpd_req_t *req)
 
 static esp_err_t images_post(httpd_req_t *req)
 {
-	char body[256], name[DM_NAME_MAX], num[16], kind[16];
+	char body[256], name[DM_NAME_MAX], num[16], kind[16], folder[DM_ID_MAX];
 	if (read_body(req, body, sizeof(body)) != 0 ||
 	    json_get(body, "name", name, sizeof(name)) != 1 ||
 	    json_get(body, "size_mb", num, sizeof(num)) != 3 ||
@@ -413,7 +429,11 @@ static esp_err_t images_post(httpd_req_t *req)
 		return send_error(req, 400, "Bad request");
 	if (!diskmgr_hd_size_ok(atoi(num)))
 		return send_error(req, 400, "Not one of the sizes on offer");
-	int err = diskmgr_create_hd(name, atoi(num), strcmp(kind, "freedos") == 0);
+	/* "folder": "hdd/DOS"; left out: "hdd" */
+	int t = json_get(body, "folder", folder, sizeof(folder));
+	if (t != 0 && t != 1)
+		return send_error(req, 400, "Bad request");
+	int err = diskmgr_create_hd(t ? folder : NULL, name, atoi(num), strcmp(kind, "freedos") == 0);
 	if (err)
 		return send_dm_error(req, err);
 	httpd_resp_set_status(req, "202 Accepted");
@@ -423,10 +443,43 @@ static esp_err_t images_post(httpd_req_t *req)
 /* the path of the image the request's URL names (DM_OK, or why not) */
 static int image_arg(httpd_req_t *req, const char *prefix, char *path)
 {
-	char id[DM_NAME_MAX + 8];
+	char id[DM_ID_MAX];
 	if (uri_tail(req, prefix, id, sizeof(id)) != 0)
 		return DM_ERR_ARG;
 	return diskmgr_id_to_path(id, path);
+}
+
+/* ---- folders on the card ---- */
+
+static esp_err_t folders_post(httpd_req_t *req)
+{
+	char body[160], id[DM_ID_MAX];
+	if (read_body(req, body, sizeof(body)) != 0 || json_get(body, "path", id, sizeof(id)) != 1)
+		return send_error(req, 400, "Bad request");
+	int err = diskmgr_mkdir(id);
+	return err ? send_dm_error(req, err) : send_ok(req);
+}
+
+static esp_err_t folder_delete(httpd_req_t *req)
+{
+	char id[DM_ID_MAX], v[8];
+	if (uri_tail(req, "/api/folders/", id, sizeof(id)) != 0)
+		return send_dm_error(req, DM_ERR_ARG);
+	int recursive = query_get(req, "recursive", v, sizeof(v)) == 0 && v[0] == '1';
+	int err = diskmgr_rmdir(id, recursive);
+	return err ? send_dm_error(req, err) : send_ok(req);
+}
+
+/* an image or a folder gets another name, another folder, or both */
+static esp_err_t move_post(httpd_req_t *req)
+{
+	char body[256], from[DM_ID_MAX], to[DM_ID_MAX];
+	if (read_body(req, body, sizeof(body)) != 0 ||
+	    json_get(body, "from", from, sizeof(from)) != 1 ||
+	    json_get(body, "to", to, sizeof(to)) != 1)
+		return send_error(req, 400, "Bad request");
+	int err = diskmgr_move(from, to);
+	return err ? send_dm_error(req, err) : send_ok(req);
 }
 
 /* download an image file, in chunks */
@@ -588,6 +641,9 @@ static esp_err_t image_put(httpd_req_t *req)
 	if (!floppy && (total < 4 * 1008 * 512 || total % 512))
 		return send_error(req, 400, "Not the size of a hard disk image");
 	if ((err = diskmgr_size_err(total)) != 0)
+		return send_dm_error(req, err);
+	/* (asked before the bytes arrive, not when they are to take their name) */
+	if ((err = diskmgr_image_folder_ok(path)) != 0)
 		return send_dm_error(req, err);
 	int exists = imgio_stat(path, NULL) == 0;
 	int overwrite = query_get(req, "overwrite", v, sizeof(v)) == 0 && v[0] == '1';
@@ -1057,6 +1113,47 @@ static esp_err_t mkdir_post(httpd_req_t *req)
 	return fr == FR_OK ? send_ok(req) : send_fr_error(req, fr);
 }
 
+/* A file or folder inside an image gets another name, another folder, or
+   both: ?path=/GAMES/OLD.TXT&to=/DOCS/NEW.TXT */
+static esp_err_t rename_post(httpd_req_t *req)
+{
+	static char to[FS_PATH_MAX], dst[FS_PATH_MAX + 8];
+	FILINFO fno;
+	if (fs_begin(req, "/api/rename/", 1, 0) != 0)
+		return ESP_OK;
+	const char *problem = NULL;
+	int status = 400;
+	size_t n = strlen(fsr.path);
+	if (query_get(req, "to", to, sizeof(to)) != 0 || to[0] != '/' || strstr(to, "..") ||
+	    strchr(to, '\\') || strchr(to, ':') || n <= 3) {
+		problem = "Bad path";
+	} else {
+		size_t m = strlen(to);
+		while (m > 1 && to[m - 1] == '/')
+			to[--m] = 0;
+		snprintf(dst, sizeof(dst), "%s%s", fsr.drv, to);
+		if (!diskmgr_name_ok(last_part(to)))
+			problem = "Names inside an image are upper-case 8.3 (like GAME.EXE)";
+		else if (strncasecmp(dst, fsr.path, n) == 0 && dst[n] == '/')
+			problem = "A folder cannot be moved into itself";
+	}
+	if (problem) {
+		imgfs_close(0);
+		return send_error(req, status, problem);
+	}
+	FRESULT fr = FR_OK;
+	if (strcasecmp(dst, fsr.path) != 0) {
+		/* (FatFs would say FR_EXIST too, but not for every case of it) */
+		fr = f_stat(dst, &fno) == FR_OK ? FR_EXIST : f_rename(fsr.path, dst);
+	} else {
+		fr = f_stat(fsr.path, &fno);
+	}
+	imgfs_close(0);
+	if (fr == FR_EXIST)
+		return send_error_code(req, 409, "The name is already taken", "exists");
+	return fr == FR_OK ? send_ok(req) : send_fr_error(req, fr);
+}
+
 /* ---- the web UI ---- */
 
 static esp_err_t static_get(httpd_req_t *req)
@@ -1079,7 +1176,7 @@ static esp_err_t static_get(httpd_req_t *req)
 	return httpd_resp_send(req, (const char *) start, end - start);
 #else
 	httpd_resp_set_type(req, "text/plain");
-	return httpd_resp_sendstr(req, "tiny386 disk manager: this firmware was built without "
+	return httpd_resp_sendstr(req, "ESPC386 disk manager: this firmware was built without "
 				  "the web UI (esp/main/www/). The API is at /api/state.\n");
 #endif
 }
@@ -1105,6 +1202,9 @@ void web_start(void)
 		{ "/api/time", HTTP_POST, time_post },
 		{ "/api/sd/format", HTTP_POST, sd_format_post },
 		{ "/api/images", HTTP_POST, images_post },
+		{ "/api/folders", HTTP_POST, folders_post },
+		{ "/api/folders/*", HTTP_DELETE, folder_delete },
+		{ "/api/move", HTTP_POST, move_post },
 		{ "/api/images/*", HTTP_GET, image_get },
 		{ "/api/images/*", HTTP_PUT, image_put },
 		{ "/api/images/*", HTTP_DELETE, image_delete },
@@ -1114,6 +1214,7 @@ void web_start(void)
 		{ "/api/file/*", HTTP_PUT, file_put },
 		{ "/api/file/*", HTTP_DELETE, file_delete },
 		{ "/api/mkdir/*", HTTP_POST, mkdir_post },
+		{ "/api/rename/*", HTTP_POST, rename_post },
 		{ "/", HTTP_GET, static_get },
 		{ "/index.html", HTTP_GET, static_get },
 		{ "/app.js", HTTP_GET, static_get },
@@ -1125,9 +1226,10 @@ void web_start(void)
 	io_buf = heap_caps_malloc(IO_BUF, MALLOC_CAP_SPIRAM);
 	json = heap_caps_malloc(JSON_BUF, MALLOC_CAP_SPIRAM);
 	images = heap_caps_malloc(sizeof(dm_image_t) * DM_MAX_IMAGES, MALLOC_CAP_SPIRAM);
+	folders = heap_caps_malloc(sizeof(dm_folder_t) * DM_MAX_FOLDERS, MALLOC_CAP_SPIRAM);
 	/* zeroed: FatFs here allocates a FIL's sector buffer when its pointer is NULL */
 	fil = heap_caps_calloc(1, sizeof(FIL), MALLOC_CAP_SPIRAM);
-	if (!io_buf || !json || !images || !fil) {
+	if (!io_buf || !json || !images || !folders || !fil) {
 		ESP_LOGE(TAG, "no memory for the web server");
 		return;
 	}

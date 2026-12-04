@@ -49,7 +49,7 @@ function Shell() {
       <header className="border-b bg-card">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-6 gap-y-1 px-4 pt-3">
           <div className="font-mono text-[15px] font-semibold tracking-tight">
-            <span className="text-primary">tiny386</span>
+            <span className="text-primary">ESPC386</span>
             <span className="text-muted-foreground"> disk manager</span>
           </div>
           <div className="ml-auto flex items-center gap-2 font-mono text-xs text-muted-foreground" data-testid="net">
@@ -105,7 +105,7 @@ function Shell() {
         ) : route.page === "drives" ? (
           <DrivesPage />
         ) : route.page === "images" ? (
-          <ImagesPage />
+          <ImagesPage folder={route.folder} />
         ) : (
           <BrowsePage image={route.image} path={route.path} />
         )}

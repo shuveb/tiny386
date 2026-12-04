@@ -25,6 +25,8 @@ export function toast(kind: ToastKind, text: string) {
   const id = nextId++;
   items = [...items.slice(-3), { id, kind, text }];
   emit();
+  // An error of several lines (what failed of many things) stays until it is dismissed.
+  if (kind === "error" && text.includes("\n")) return;
   setTimeout(() => dismiss(id), kind === "error" ? 10000 : 4000);
 }
 
@@ -61,7 +63,7 @@ export function Toaster() {
           ) : (
             <CircleCheck className="mt-0.5 size-4 shrink-0 text-success" />
           )}
-          <div className="min-w-0 flex-1 break-words">{t.text}</div>
+          <div className="min-w-0 flex-1 whitespace-pre-line break-words">{t.text}</div>
           <button
             type="button"
             aria-label="Dismiss"

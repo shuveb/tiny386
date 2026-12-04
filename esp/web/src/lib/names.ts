@@ -37,6 +37,13 @@ export function proposeName(original: string, defaultExt = ""): string {
   return ext ? `${base}.${ext}` : base;
 }
 
+/** Null when `name` can be a folder's name on the card (1 to 8 characters, no dot), else
+ *  what is wrong with it. */
+export function folderNameError(name: string): string | null {
+  if (name.includes(".")) return "Folder names have no dot";
+  return nameError(name);
+}
+
 /** Adds `.IMG` when the name has no extension: the board lists only *.IMG as images. */
 export function asImageName(name: string): string {
   return name && !name.includes(".") ? `${name}.IMG` : name;

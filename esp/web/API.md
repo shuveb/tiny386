@@ -3,8 +3,9 @@
 Served by the board (`esp/main/web.c`) on port 80, no login. JSON bodies are UTF-8.
 Every error from an API route is an HTTP status with `{"error": "text for the user"}`:
 400 bad request, 404 not found, 409 in use / busy, 413 too big, 507 no space, 500 other.
-"An image (or file) of that name exists" also carries `"code": "exists"`, so that a
-client can tell it from the other 409s.
+"The name is already taken" (an image, a folder, the target of a rename or of a file
+upload) also carries `"code": "exists"`, so that a client can tell it from the other
+409s; `POST /api/mkdir` on a name that is there answers the text without the code.
 (A path that is no route, or a wrong method, gets the server's own plain-text 404 or 405.)
 
 ## Image ids
@@ -16,6 +17,15 @@ as images, and any other name under `floppy` or `hdd` answers 400. Built-in imag
 shown the same way (`builtin/FREEDOS.IMG` for `/spiflash/freedos.img`); only their names
 are matched without regard to case.
 
+Under `floppy` and `hdd` there can be **folders**, up to 4 below each other
+(`state.folder_depth`): an image in one is `hdd/DOS/GAMES.IMG`, and the folder itself is
+named `hdd/DOS` (its *folder id*; `floppy` and `hdd` are the ids of the two top folders,
+which are always there). A folder's name is 1 to 8 characters of `A-Z 0-9 _ - ~ ! # $ %
+& ( ) @ ^ { } '`, without a dot (400 otherwise, also for a name in lower case). Folders
+on the card with other names (long ones, ones with a dot) are not listed, nor is
+anything in them. There are no folders under `builtin`. An image is a floppy or a hard
+disk image by the top folder it is under, wherever below it lies.
+
 ## State
 
 `GET /api/state`
@@ -26,20 +36,23 @@ are matched without regard to case.
     "a": {"image": "builtin/FREEDOS.IMG", "path": "/spiflash/freedos.img", "fixed": false},
     "b": {"image": null, "path": null, "fixed": false},
     "c": {"image": "builtin/HD.IMG", "path": "/spiflash/hd.img", "fixed": false},
-    "d": {"image": "hdd/GAMES.IMG", "path": "/sdcard/HDD/GAMES.IMG", "fixed": false}
+    "d": {"image": "hdd/DOS/GAMES.IMG", "path": "/sdcard/HDD/DOS/GAMES.IMG", "fixed": false}
   },
   "images": [
-    {"id": "builtin/FREEDOS.IMG", "name": "FREEDOS.IMG", "dir": "builtin",
+    {"id": "builtin/FREEDOS.IMG", "name": "FREEDOS.IMG", "folder": "builtin", "dir": "builtin",
      "kind": "floppy", "size": 1474560, "builtin": true, "in_use": "a", "busy": false},
-    {"id": "hdd/GAMES.IMG", "name": "GAMES.IMG", "dir": "hdd",
+    {"id": "hdd/DOS/GAMES.IMG", "name": "GAMES.IMG", "folder": "hdd/DOS", "dir": "hdd",
      "kind": "hd", "size": 528482304, "builtin": false, "in_use": "d", "busy": false}
   ],
+  "folders": ["hdd/DOS", "hdd/DOS/OLD", "floppy/BOOT"],
+  "folder_depth": 4,
+  "truncated": false,
   "sd": {"present": true, "state": "ok", "error": null,
          "fs": "exfat", "max_image": 137438952960,
          "total": 31902400512, "free": 30000000000},
   "hd_sizes_mb": [32, 64, 128, 256, 504, 1024, 2048, 4096, 8192, 16384, 32768],
   "job": null,
-  "net": {"ip": "192.168.1.37", "hostname": "tiny386"},
+  "net": {"ip": "192.168.1.37", "hostname": "espc386"},
   "paused": false
 }
 ```
@@ -51,6 +64,13 @@ are matched without regard to case.
 - `in_use`: drive letter the image is attached to, or null. `busy`: the web side is
   reading or writing it (upload, download, browse) right now.
 - `kind`: `floppy` or `hd`.
+- `images[].folder`: the id of the folder the image is in (its id without the name).
+  `folders`: the folders made on the card, every one with its full id, in no order
+  (`floppy` and `hdd` themselves are not in it); empty without a card. At most 160
+  images and 64 folders are listed; `truncated` is true when the card holds more, or
+  when a folder could not be read: the lists are then not everything on the card (a
+  folder may hold images that are not shown). `busy` is also true for every image in a folder
+  that is being moved or deleted.
 - `sd.present` false: no usable SD card; then only built-in images exist and nothing
   can be uploaded or created. `sd.state` says why: `none` (no card; the board looks
   for one only when it starts), `unreadable` (a card with no FAT32 or exFAT file
@@ -103,7 +123,8 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
 ## Images
 
 - `POST /api/images` body `{"name": "NEW.IMG", "size_mb": 128, "kind": "empty"}` creates
-  a hard disk image in `hdd`. `size_mb` is one of `state.hd_sizes_mb` (32 MB to 32 GB).
+  a hard disk image in `hdd`, or, with `"folder": "hdd/DOS"`, in that folder (404 when
+  it is not there, 400 for one under `floppy`). `size_mb` is one of `state.hd_sizes_mb` (32 MB to 32 GB).
   `kind`: `empty` (one formatted partition: FAT16 up to 2048, FAT32 from 4096) or
   `freedos` (the same, bootable, with FreeDOS). Returns 202 `{"ok": true}` at once;
   progress is in `state.job`.
@@ -111,7 +132,9 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   (the image and 1 MB), 413 when the image would be bigger than `sd.max_image` (4096
   and up on a card that is not exFAT; the text says so). While it is made the image is listed as `busy`: it cannot be
   put in a drive, deleted or browsed.
-- `PUT /api/images/{dir}/{name}` raw body = the image file. `dir` is `floppy` or `hdd`.
+- `PUT /api/images/{dir}/{name}` raw body = the image file. `dir` is `floppy` or `hdd`,
+  or a folder under one of them (`/api/images/hdd/DOS/NEW.IMG`; 404 when the folder is
+  not there: an upload makes no folders).
   `Content-Length` is required. Floppy images must be a standard floppy size (160 KB to
   3.84 MB: 163840, 184320, 327680, 368640, 737280, 1228800, 1474560, 1763328, 1802240,
   1884160, 2949120 ... 3932160); hard disk images are 2064384 bytes (4 cylinders) to
@@ -148,6 +171,27 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
 - `GET /api/images/{dir}/{name}` downloads (`application/octet-stream`).
 - `DELETE /api/images/{dir}/{name}` deletes. 409 when in use or busy; 400 for built-in.
 
+## Folders of images
+
+- `POST /api/folders` body `{"path": "hdd/DOS"}` makes a folder. The folder it goes
+  into must be there (404). 409 with `"code": "exists"` when the name is taken, 400
+  for a bad name, a fifth level, or when 64 folders are there.
+- `DELETE /api/folders/hdd/DOS` deletes an empty folder (409 when something is in it).
+  With `?recursive=1` the images and folders in it are deleted too. Every `*.IMG` in it goes, also one a
+  cut list (`truncated`) did not show. Files that are not images are never deleted: they stay, the folders
+  they are in with them, and the answer is 409 saying so (everything else in it is
+  gone by then).
+  409 without anything deleted when an image in the folder is in a drive or busy.
+- `POST /api/move` body `{"from": "hdd/A.IMG", "to": "hdd/DOS/B.IMG"}` renames or moves
+  an image (both ids end in `.IMG`), or, with two folder ids
+  (`{"from": "hdd/DOS", "to": "hdd/OLD/DOS"}`), a folder with all that is in it.
+  The same id twice does nothing (200). 404 when `from` or the folder `to` goes into
+  is not there; 409 with `"code": "exists"` when `to` is; 409 when the image, or an
+  image in the folder, is in a drive or busy; 400 for a move between `floppy` and
+  `hdd`, a folder into itself, a move that would put folders more than 4 deep, the
+  top folders themselves and anything `builtin`. A drive's stored choice does not
+  follow a move, which is one reason an image in a drive cannot be moved.
+
 ## Files inside an image
 
 `{image}` below is an image id (`hdd/GAMES.IMG`). All of these answer 409 while the
@@ -179,6 +223,11 @@ separated, starting with `/` (`/GAMES/KEEN`).
   (409 for a folder that is not empty; add `&recursive=1` to delete it with its content:
   400 when folders in it are nested more than 16 deep).
 - `POST /api/mkdir/{image}?path=/GAMES/NEW` makes a folder (8.3 name rule as above).
+- `POST /api/rename/{image}?path=/GAMES/OLD.TXT&to=/DOCS/NEW.TXT` renames or moves a
+  file or a folder (with its content) inside the image. The last part of `to` follows
+  the 8.3 name rule (400); the folder it names must be there (404). 409 with
+  `"code": "exists"` when `to` is taken; 400 for a folder moved into itself and for
+  the top folder. The same path twice does nothing.
 
 ## Clock
 

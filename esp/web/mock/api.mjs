@@ -3,7 +3,7 @@
 //
 // Extra endpoint for testing, not part of the firmware:
 //   GET /mock/set?sd=0|1&unreadable=0|1&formatfail=0|1&paused=0|1&free=<bytes>&busy=<image id>&idle=<image id>
-//                &slow=0|1&jobfail=0|1&jobms=<ms>&fs=exfat|fat32|fat16|unknown&sderror=<text>
+//                &foreign=<folder id>&slow=0|1&jobfail=0|1&jobms=<ms>&fs=exfat|fat32|fat16|unknown&sderror=<text>
 //                &partfail=<n>&reset=1
 // It answers with the current mock settings.
 //
@@ -64,10 +64,12 @@ function freedosFiles() {
   ];
 }
 
-function image(dirName, name, kind, size, root) {
+/** folder: "builtin", "floppy", "hdd", or a folder on the card below the last two ("hdd/WIN"). */
+function image(folder, name, kind, size, root) {
+  const dirName = folder.split("/")[0];
   return {
     // (the board spells every id in upper case, also for the built-in images)
-    id: `${dirName}/${name.toUpperCase()}`, name, dir: dirName, kind, size,
+    id: `${folder}/${name.toUpperCase()}`, name, folder, dir: dirName, kind, size,
     builtin: dirName === "builtin", busy: 0, root,
   };
 }
@@ -112,8 +114,14 @@ function reset() {
   add(image("hdd", "WORK.IMG", "hd", 67108864, dir("", [dir("TP7", [file("TURBO.EXE", 402698)]), dir("SRC", [])])));
   add(image("hdd", "WIN31.IMG", "hd", 134217728, dir("", [dir("WINDOWS", [file("WIN.COM", 44170), dir("SYSTEM", [file("KRNL386.EXE", 76400)])])])));
 
+  add(image("hdd/WIN", "WIN95.IMG", "hd", 268435456, dir("", [dir("WINDOWS", [file("WIN.COM", 22679)])])));
+  add(image("floppy/BOOT", "DOS5.IMG", "floppy", 1474560, dir("", [file("COMMAND.COM", 47845, "1991-04-09T05:00:00")])));
+
   S = {
     images,
+    folders: new Set(["hdd/WIN", "hdd/WIN/OLD", "floppy/BOOT"]),
+    foreign: new Set(),
+    jobFolder: null,
     drives: { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null },
     sd: true,
     sdState: "ok",      // none | ok | unreadable | formatting (S.sd is true only with "ok")
@@ -159,7 +167,25 @@ function sizeError(size) {
   if (S.sdFs !== "exfat" && size > MAX_IMAGE_FAT) return [413, NEEDS_EXFAT];
   return null;
 }
-const EXISTS = "An image of that name exists";
+const EXISTS = "The name is already taken";
+const FOLDER_RE = new RegExp(`^[${NAME_CHARS}]{1,8}$`);
+const FOLDER_NAME_ERROR = "Folder names are 1 to 8 characters, upper-case, without a dot (like GAMES)";
+const FOLDER_DEPTH = 4;
+const NO_FOLDER = "No such folder";
+const isTop = (id) => id === "floppy" || id === "hdd";
+const folderExists = (id) => isTop(id) || S.folders.has(id);
+const parentOf = (id) => id.slice(0, id.lastIndexOf("/"));
+const lastOf = (id) => id.slice(id.lastIndexOf("/") + 1);
+/** Why `id` cannot be a folder's id on the card: [status, text], or null (parse_id in diskmgr.c). */
+function folderIdError(id) {
+  const [top, ...names] = id.split("/");
+  if (top !== "floppy" && top !== "hdd") return [400, "Bad request"];
+  if (!names.every((n) => FOLDER_RE.test(n))) return [400, FOLDER_NAME_ERROR];
+  if (names.length > FOLDER_DEPTH) return [400, "Folders go 4 deep at most"];
+  return null;
+}
+/** The images in a folder, however deep. */
+const imagesIn = (id) => [...S.images.values()].filter((im) => im.id.startsWith(id + "/"));
 const IMAGE_NAME_ERROR = "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
 const imageNameOk = (name) => NAME_RE.test(name) && name.endsWith(".IMG");
 /** Built-in images are found whatever the case; names on the card are upper-case only. */
@@ -266,24 +292,27 @@ function stateJson() {
     drives[l] = im
       ? {
           image: im.id,
-          path: im.builtin ? `/spiflash/${im.name}` : `/sdcard/${im.dir === "hdd" ? "HDD" : "FLOPPY"}/${im.name}`,
+          path: im.builtin ? `/spiflash/${im.name}` : `/sdcard/${im.id.replace(/^hdd/, "HDD").replace(/^floppy/, "FLOPPY")}`,
           fixed: false,
         }
       : { image: null, path: null, fixed: false };
   }
   const images = [...S.images.values()].filter(visible).map((im) => ({
-    id: im.id, name: im.name, dir: im.dir, kind: im.kind, size: im.size,
+    id: im.id, name: im.name, folder: im.folder, dir: im.dir, kind: im.kind, size: im.size,
     builtin: im.builtin, in_use: inUse(im.id), busy: im.busy > 0,
   }));
   return {
     drives,
     images,
+    folders: S.sd ? [...S.folders] : [],
+    folder_depth: FOLDER_DEPTH,
+    truncated: false,
     sd: S.sd
       ? { present: true, state: "ok", error: S.sdNote, fs: S.sdFs, max_image: maxImage(), total: S.sdTotal, free: sdFree() }
       : { present: false, state: S.sdState, error: S.sdError, fs: null, max_image: 0, total: 0, free: 0 },
     hd_sizes_mb: HD_SIZES_MB,
     job: S.job,
-    net: { ip: "192.168.1.37", hostname: "tiny386" },
+    net: { ip: "192.168.1.37", hostname: "espc386" },
     paused: S.paused,
   };
 }
@@ -344,12 +373,18 @@ async function imageCreate(req, res) {
   const total = body.size_mb * MB;
   const sizeErr = sizeError(total);
   if (sizeErr) return fail(res, ...sizeErr);
-  if (S.images.has(`hdd/${name}`)) return fail(res, 409, EXISTS, "exists");
+  const folder = body.folder === undefined ? "hdd" : String(body.folder);
+  const folderErr = folderIdError(folder);
+  if (folderErr) return fail(res, ...folderErr);
+  if (folder.split("/")[0] !== "hdd") return fail(res, 400, "Hard disk images are made under hdd");
+  if (!folderExists(folder)) return fail(res, 404, NO_FOLDER);
+  if (S.images.has(`${folder}/${name}`)) return fail(res, 409, EXISTS, "exists");
   if (total + MB > sdFree()) return fail(res, 507, "Not enough space on the SD card");
   if (S.job && !S.job.finished) return fail(res, 409, "The image is busy");
 
   const job = { kind: "create", name, done: 0, total, error: null, finished: false };
   S.job = job;
+  S.jobFolder = folder;
   const failAt = S.jobFail ? 0.5 : 2;
   const step = 200;
   if (S.jobTimer) clearInterval(S.jobTimer);
@@ -361,7 +396,8 @@ async function imageCreate(req, res) {
     } else if (job.done >= total) {
       job.finished = true;
       const root = dir("", body.kind === "freedos" ? freedosFiles() : []);
-      S.images.set(`hdd/${name}`, image("hdd", name, "hd", total, root));
+      if (folderExists(folder)) S.images.set(`${folder}/${name}`, image(folder, name, "hd", total, root));
+      else job.error = "The file could not be created";
     }
     if (job.finished) {
       clearInterval(S.jobTimer);
@@ -374,10 +410,15 @@ async function imageCreate(req, res) {
 
 // As image_put() in web.c, check for check. The board serves one request at a time;
 // here two can overlap, and the second image upload is refused as busy.
-async function imagePut(req, res, d, name, query) {
+async function imagePut(req, res, id, query) {
+  const folder = parentOf(id);
+  const name = lastOf(id);
+  const d = id.split("/")[0];
   if (d !== "floppy" && d !== "hdd") return failBody(req, res, 400, "Images can only be uploaded to floppy or hdd");
   if (!S.sd) return failBody(req, res, 400, "No SD card");
   if (!imageNameOk(name)) return failBody(req, res, 400, IMAGE_NAME_ERROR);
+  const folderErr = folderIdError(folder);
+  if (folderErr) return failBody(req, res, ...folderErr);
   const len = req.headers["content-length"];
   if (len == null) return failBody(req, res, 400, "Content-Length is required");
   const bodySize = Number(len);
@@ -397,7 +438,7 @@ async function imagePut(req, res, d, name, query) {
     return failBody(req, res, 400, "Not the size of a hard disk image");
   const sizeErr = sizeError(size);
   if (sizeErr) return failBody(req, res, ...sizeErr);
-  const id = `${d}/${name}`;
+  if (!folderExists(folder)) return failBody(req, res, 404, NO_FOLDER);
   const old = S.images.get(id);
   if (old && query.get("overwrite") !== "1") return failBody(req, res, 409, EXISTS, "exists");
 
@@ -440,7 +481,8 @@ async function imagePut(req, res, d, name, query) {
     S.upload = up; // more parts to come
     return send(res, 200, { ok: true, received: up.received });
   }
-  S.images.set(id, image(d, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
+  if (!folderExists(folder)) return fail(res, 500, "Read or write error"); // deleted meanwhile
+  S.images.set(id, image(folder, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
   S.last = { id, size, sha256: up.hash.digest("hex") };
   send(res, 200, { ok: true });
 }
@@ -457,6 +499,111 @@ function imageDelete(res, im) {
   if (l) return fail(res, 409, `${im.name} is attached to drive ${l.toUpperCase()}:`);
   if (im.busy > 0) return fail(res, 409, `${im.name} is busy`);
   S.images.delete(im.id);
+  ok(res);
+}
+
+// ---- folders on the card ------------------------------------------------------
+
+async function folderCreate(req, res) {
+  const body = await readJson(req);
+  if (!body || typeof body.path !== "string") return fail(res, 400, "Bad request");
+  const id = body.path;
+  if (!S.sd) return fail(res, 400, "No SD card");
+  const err = folderIdError(id);
+  if (err) return fail(res, ...err);
+  if (isTop(id)) return fail(res, 409, EXISTS, "exists");
+  if (!folderExists(parentOf(id))) return fail(res, 404, NO_FOLDER);
+  if (S.folders.has(id)) return fail(res, 409, EXISTS, "exists");
+  if (S.folders.size >= 64) return fail(res, 400, "The card has 64 folders of images: no more can be made");
+  S.folders.add(id);
+  ok(res);
+}
+
+/** Why a folder cannot be moved or deleted now: an image in it is in a drive or busy. */
+function folderHeld(id) {
+  // (an image being made holds the folders it is in, as on the board)
+  if (S.job && !S.job.finished && S.jobFolder && (S.jobFolder + "/").startsWith(id + "/")) return "The image is busy";
+  for (const im of imagesIn(id)) {
+    if (inUse(im.id)) return "The image is attached to a drive";
+    if (im.busy > 0) return "The image is busy";
+  }
+  return null;
+}
+
+function folderDelete(res, id, recursive) {
+  if (!S.sd) return fail(res, 400, "No SD card");
+  const err = folderIdError(id);
+  if (err) return fail(res, ...err);
+  if (isTop(id)) return fail(res, 400, "Bad request");
+  if (!S.folders.has(id)) return fail(res, 404, NO_FOLDER);
+  const held = folderHeld(id);
+  if (held) return fail(res, 409, held);
+  const below = [...S.folders].filter((f) => f.startsWith(id + "/"));
+  // folders with a file in them that is no image (/mock/set?foreign=): they stay, and
+  // so do the folders they are in
+  const kept = (f) => [...S.foreign].some((x) => (x + "/").startsWith(f + "/"));
+  if (!recursive && (below.length || imagesIn(id).length || kept(id))) return fail(res, 409, "The folder is not empty");
+  for (const im of imagesIn(id)) S.images.delete(im.id);
+  for (const f of below) if (!kept(f)) S.folders.delete(f);
+  if (kept(id))
+    return fail(res, 409, "The folder holds files that are not images: they are left, and the folder with them");
+  S.folders.delete(id);
+  ok(res);
+}
+
+async function moveEndpoint(req, res) {
+  const body = await readJson(req);
+  if (!body || typeof body.from !== "string" || typeof body.to !== "string") return fail(res, 400, "Bad request");
+  const { from, to } = body;
+  if (from.startsWith("builtin") || to.startsWith("builtin")) return fail(res, 400, "Built-in images cannot be changed");
+  if (!S.sd) return fail(res, 400, "No SD card");
+  const isImage = /\.IMG$/i.test(from);
+  const CROSS = "Floppy images stay under floppy and hard disk images under hdd, and a folder cannot go into itself";
+  if (isImage) {
+    for (const id of [from, to]) {
+      if (!imageNameOk(lastOf(id))) return fail(res, 400, IMAGE_NAME_ERROR);
+      const err = folderIdError(parentOf(id));
+      if (err) return fail(res, ...err);
+    }
+    if (from.split("/")[0] !== to.split("/")[0]) return fail(res, 400, CROSS);
+    const im = S.images.get(from);
+    if (!im) return fail(res, 404, "No such image");
+    if (from === to) return ok(res);
+    if (S.images.has(to)) return fail(res, 409, EXISTS, "exists");
+    if (!folderExists(parentOf(to))) return fail(res, 404, NO_FOLDER);
+    if (inUse(from)) return fail(res, 409, "The image is attached to a drive");
+    if (im.busy > 0) return fail(res, 409, "The image is busy");
+    S.images.delete(from);
+    S.images.set(to, { ...im, id: to, name: lastOf(to), folder: parentOf(to) });
+    return ok(res);
+  }
+  for (const id of [from, to]) {
+    const err = folderIdError(id);
+    if (err) return fail(res, ...err);
+    if (isTop(id)) return fail(res, 400, "Bad request");
+  }
+  if (from.split("/")[0] !== to.split("/")[0]) return fail(res, 400, CROSS);
+  if (!S.folders.has(from)) return fail(res, 404, NO_FOLDER);
+  if (from === to) return ok(res);
+  if (to.startsWith(from + "/")) return fail(res, 400, CROSS);
+  if (S.folders.has(to)) return fail(res, 409, EXISTS, "exists");
+  if (!folderExists(parentOf(to))) return fail(res, 404, NO_FOLDER);
+  const below = [...S.folders].filter((f) => f.startsWith(from + "/"));
+  const depth = (id) => id.split("/").length - 1;
+  const height = Math.max(0, ...below.map((f) => depth(f) - depth(from)));
+  if (depth(to) + height > FOLDER_DEPTH) return fail(res, 400, "Folders go 4 deep at most");
+  const held = folderHeld(from);
+  if (held) return fail(res, 409, held);
+  const moved = (id) => to + id.slice(from.length);
+  for (const im of imagesIn(from)) {
+    S.images.delete(im.id);
+    const id = moved(im.id);
+    S.images.set(id, { ...im, id, folder: parentOf(id) });
+  }
+  for (const f of [from, ...below]) {
+    S.folders.delete(f);
+    S.folders.add(moved(f));
+  }
   ok(res);
 }
 
@@ -500,6 +647,29 @@ async function fsEndpoint(req, res, what, im, query) {
     if (p.children.some((c) => c.name === name)) return fail(res, 409, "The name is already taken");
     if (fsFree(im) < 4096) return fail(res, 507, "The image is full");
     p.children.push(dir(name, [], now()));
+    return ok(res);
+  }
+
+  if (what === "rename" && method === "POST") {
+    if (!fsImage(res, im, true)) return;
+    const to = query.get("to") ?? "";
+    const src = splitPath(path);
+    const dst = splitPath(to);
+    if (!to.startsWith("/") || !src.name) return fail(res, 400, "Bad path");
+    if (!NAME_RE.test(dst.name)) return fail(res, 400, "Names inside an image are upper-case 8.3 (like GAME.EXE)");
+    const norm = (p) => "/" + p.split("/").filter(Boolean).join("/");
+    if ((norm(to) + "/").startsWith(norm(path) + "/") && norm(to) !== norm(path))
+      return fail(res, 400, "A folder cannot be moved into itself");
+    const sp = lookup(im.root, src.parent);
+    const node = sp && sp.dir ? sp.children.find((c) => c.name === src.name) : null;
+    if (!node) return fail(res, 404, "No such file or folder");
+    if (norm(to) === norm(path)) return ok(res);
+    const dp = lookup(im.root, dst.parent);
+    if (!dp || !dp.dir) return fail(res, 404, "No such file or folder");
+    if (dp.children.some((c) => c.name === dst.name)) return fail(res, 409, EXISTS, "exists");
+    sp.children.splice(sp.children.indexOf(node), 1);
+    node.name = dst.name;
+    dp.children.push(node);
     return ok(res);
   }
 
@@ -577,6 +747,7 @@ function mockSet(res, q) {
     S.sdError = null;
     if (!S.sd) {
       for (const [id, im] of S.images) if (!im.builtin) S.images.delete(id);
+      S.folders.clear();
       for (const l of "abcd") if (S.drives[l] && !S.images.has(S.drives[l])) S.drives[l] = null;
     }
   }
@@ -596,6 +767,7 @@ function mockSet(res, q) {
   if (flag("jobfail") !== null) S.jobFail = flag("jobfail");
   if (q.has("jobms")) S.jobMs = Math.max(200, Number(q.get("jobms")) || 5000);
   if (q.has("free")) S.sdFreeOverride = q.get("free") === "" ? null : Number(q.get("free"));
+  if (q.has("foreign")) S.foreign.add(q.get("foreign"));
   if (q.has("busy")) {
     const im = S.images.get(q.get("busy"));
     if (im) im.busy = 1;
@@ -635,8 +807,10 @@ export async function handle(req, res) {
       else fail(res, 404, "Not found");
       return true;
     }
-    const [, what, a, b] = seg;
+    const [, what, a] = seg;
     const n = seg.length;
+    /** what follows /api/<what>/: an image's or a folder's id */
+    const id = seg.slice(2).join("/");
 
     if (what === "state" && n === 2 && m === "GET") {
       send(res, 200, stateJson());
@@ -692,18 +866,24 @@ export async function handle(req, res) {
       ok(res);
     } else if (what === "images" && n === 2 && m === "POST") {
       await imageCreate(req, res);
-    } else if (what === "images" && n === 4 && m === "PUT") {
-      await imagePut(req, res, a, b, q);
-    } else if (what === "images" && n === 4 && (m === "GET" || m === "DELETE")) {
-      const im = S.images.get(imageKey(`${a}/${b}`));
-      if (!im || !visible(im)) fail(res, 404, `No image ${a}/${b}`);
+    } else if (what === "folders" && n === 2 && m === "POST") {
+      await folderCreate(req, res);
+    } else if (what === "folders" && n >= 3 && m === "DELETE") {
+      folderDelete(res, id, q.get("recursive") === "1");
+    } else if (what === "move" && n === 2 && m === "POST") {
+      await moveEndpoint(req, res);
+    } else if (what === "images" && n >= 4 && m === "PUT") {
+      await imagePut(req, res, id, q);
+    } else if (what === "images" && n >= 4 && (m === "GET" || m === "DELETE")) {
+      const im = S.images.get(imageKey(id));
+      if (!im || !visible(im)) fail(res, 404, `No image ${id}`);
       else if (m === "GET") imageGet(res, im);
       else imageDelete(res, im);
-    } else if ((what === "fs" || what === "file" || what === "mkdir") && n === 4) {
-      const im = S.images.get(imageKey(`${a}/${b}`));
+    } else if ((what === "fs" || what === "file" || what === "mkdir" || what === "rename") && n >= 4) {
+      const im = S.images.get(imageKey(id));
       if (!im || !visible(im)) {
-        if (m === "PUT") await failBody(req, res, 404, `No image ${a}/${b}`);
-        else fail(res, 404, `No image ${a}/${b}`);
+        if (m === "PUT") await failBody(req, res, 404, `No image ${id}`);
+        else fail(res, 404, `No image ${id}`);
       } else await fsEndpoint(req, res, what, im, q);
     } else {
       if (m === "PUT" || m === "POST") await failBody(req, res, 404, "Not found");

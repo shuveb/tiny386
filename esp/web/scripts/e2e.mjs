@@ -123,7 +123,7 @@ try {
   await expect(page.getByTestId("drive-a").getByText("1.41 MB"), "A: size is human-readable (1.41 MB)");
   await expect(page.getByTestId("drive-b").getByText("empty", { exact: true }), "B: is empty");
   await expect(page.getByTestId("drive-c").getByText("hd.img"), "C: shows hd.img");
-  await expect(page.getByTestId("net").getByText("tiny386 · 192.168.1.37"), "hostname and IP shown");
+  await expect(page.getByTestId("net").getByText("espc386 · 192.168.1.37"), "hostname and IP shown");
   check(requests.some((r) => r === `POST ${BASE}/api/time`), "POST /api/time sent on load");
   const clock = (await mock("")).clock;
   check(Math.abs(new Date(clock).getTime() - Date.now()) < 5000, `mock clock set to browser time (${clock})`);
@@ -134,6 +134,7 @@ try {
   check((await dialog().getByText("freedos.img").count()) === 0, "picker hides the image that is in A:");
   check((await dialog().getByText("GAMES.IMG").count()) === 0, "floppy picker hides hard disk images");
   await shot(page, "02-picker");
+  await expect(dialog().getByText("SD floppy · BOOT"), "picker says which folder an image is in");
   await dialog().getByText("DOS622.IMG").click();
   await expect(page.getByTestId("drive-b").getByText("DOS622.IMG"), "B: now holds DOS622.IMG (no confirmation for a floppy)");
   await page.getByTestId("drive-b").getByRole("button", { name: "Eject" }).click();
@@ -186,10 +187,34 @@ try {
   // ---- Images ----------------------------------------------------------------
   step = "images";
   console.log("Images");
+  /** The Floppy, Hard disk or Built-in list. */
+  const goTop = (id) => page.getByTestId(`top-${id}`).click();
+  const folderRow = (id) => page.getByTestId(`folder-${id}`);
+  const queue = () => dialog().getByTestId("image-queue");
+  const nameInput = (i = 0) => queue().locator("input").nth(i);
+  const kindSelect = (i = 0) => queue().locator("select").nth(i);
+  /** Choose files with "Upload images": the dialog opens with them. */
+  const chooseImages = (files) => page.getByTestId("image-input").setInputFiles(files);
+  const img = (name, size, fill = 1) => ({ name, mimeType: "application/octet-stream", buffer: Buffer.alloc(size, fill) });
+  const uploadButton = () => dialog().getByRole("button", { name: /^(Upload|Try again)$/ });
+  /** The dialog's own button at the bottom: Cancel while it works, else Close. */
+  const closeDialog = () => dialog().getByRole("button", { name: /^(Close|Cancel)$/ }).first().click();
+  const boardState = async () => (await fetch(`${BASE}/api/state`)).json();
+  const hasImage = async (id) => (await boardState()).images.some((im) => im.id === id);
+
   await page.getByRole("link", { name: "Images", exact: true }).click();
-  await expect(row("builtin/FREEDOS.IMG").getByRole("cell", { name: "in A:", exact: true }), "freedos.img has the in-use badge with the drive letter");
+  await expect(row("floppy/DOS622.IMG").getByText("1.41 MB"), "the page opens on the floppy images");
+  await expect(page.getByTestId("top-hdd").getByText("4", { exact: true }), "the Hard disk tab counts its images, those in folders too");
+  await goTop("builtin");
+  check(page.url().endsWith("#/images/builtin"), "the list shown is in the URL hash");
+  await expect(row("builtin/FREEDOS.IMG").getByText("in A:", { exact: true }).last(), "freedos.img has the in-use badge with the drive letter");
+  check(await row("builtin/FREEDOS.IMG").getByRole("button", { name: /Delete/ }).isDisabled(), "built-in image cannot be deleted");
+  check(await row("builtin/FREEDOS.IMG").getByRole("button", { name: /Download/ }).isDisabled(), "an image in a drive is not offered for download");
+  check((await page.getByRole("checkbox").count()) === 0, "built-in images cannot be selected");
+  check(await page.getByRole("button", { name: "New folder" }).isDisabled(), "no folders among the built-in images");
+  await goTop("hdd");
   await expect(row("hdd/GAMES.IMG").getByText("504 MB"), "GAMES.IMG is 504 MB");
-  await expect(row("hdd/GAMES.IMG").getByRole("cell", { name: "SD hard disk", exact: true }), "where column says SD hard disk");
+  await expect(folderRow("hdd/WIN").getByText("1 image"), "a folder is listed with the number of images in it");
   await expect(page.getByTestId("sd-space").getByText("free of"), "SD free/total shown");
   await expect(page.getByTestId("sd-fs").getByText("exFAT"), "the card's file system is shown (exFAT)");
   check((await page.getByTestId("sd-fs-note").count()) === 0, "no note about exFAT on an exFAT card");
@@ -197,59 +222,56 @@ try {
   await expect(page.getByTestId("what-fits").getByText(/Disks of 4 GB to 32 GB get one FAT32 partition\. Needs FreeDOS, MS-DOS 7\.1 or Windows 95 OSR2 \(95B\)/), "What fits: opens and lists the limits");
   await expect(page.getByTestId("what-fits").getByText(/Disks up to 504 MB get one FAT16 partition\. Every DOS reads it/), "What fits: FAT16 up to 504 MB is read by every DOS");
   await expect(page.getByTestId("what-fits").getByText(/Disks of 1 GB and 2 GB get one FAT16 partition too\. Needs a DOS that uses LBA: FreeDOS, or MS-DOS 7 \/ Windows 95 and later/), "What fits: FAT16 of 1 GB and 2 GB needs a DOS that uses LBA");
-  const maxImage = (await (await fetch(`${BASE}/api/state`)).json()).sd.max_image;
+  const maxImage = (await boardState()).sd.max_image;
   check(maxImage === 137438952960, `exFAT card: sd.max_image is 2^28 - 1 sectors (${maxImage})`);
   await shot(page, "05b-what-fits");
   await page.getByTestId("what-fits").getByText("What fits").click();
-  check(await row("builtin/FREEDOS.IMG").getByRole("button", { name: /Delete/ }).isDisabled(), "built-in image cannot be deleted");
-  check(await row("builtin/FREEDOS.IMG").getByRole("button", { name: /Download/ }).isDisabled(), "an image in a drive is not offered for download");
   check((await row("hdd/WORK.IMG").getByRole("link", { name: /Download/ }).count()) === 1, "an idle image has its download link");
   await shot(page, "05-images");
 
-  // Upload: name proposal, default destination, progress, 409 -> overwrite.
+  // Upload: name proposal, kind from the size, progress.
+  await goTop("floppy");
   await mock("slow=1");
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "my disk (v2).image", mimeType: "application/octet-stream", buffer: Buffer.alloc(1474560, 7) });
-  const proposed = await dialog().locator("#up-name").inputValue();
+  await chooseImages(img("my disk (v2).image", 1474560, 7));
+  const proposed = await nameInput().inputValue();
   check(proposed === "MYDISK(V.IMG", `8.3 name proposed, ending in .IMG: ${proposed}`);
-  check(await dialog().getByRole("radio", { name: /Floppy image/ }).isChecked(), "1.44 MB file defaults to floppy");
-  await expect(dialog().getByText("For drives A: and B:, a standard floppy size up to 3.84 MB"), "floppy hint says up to 3.84 MB");
-  await dialog().locator("#up-name").fill("bad name.img");
+  check((await kindSelect().inputValue()) === "floppy", "1.44 MB file is taken for a floppy");
+  await expect(dialog().getByText(/a standard floppy size up to 3\.84 MB/), "the dialog says what a floppy image is");
+  await nameInput().fill("bad name.img");
   await expect(dialog().getByText(/Allowed: A-Z/), "invalid name is reported");
-  check(await dialog().getByRole("button", { name: "Upload", exact: true }).isDisabled(), "upload disabled while the name is invalid");
-  await dialog().locator("#up-name").fill("TEST.IMA");
+  check(await uploadButton().isDisabled(), "upload disabled while the name is invalid");
+  await nameInput().fill("TEST.IMA");
   await expect(dialog().getByText("Image names end in .IMG"), "another extension is refused");
-  check(await dialog().getByRole("button", { name: "Upload", exact: true }).isDisabled(), "upload disabled for a name not ending in .IMG");
-  await dialog().locator("#up-name").fill("test");
-  await expect(dialog().getByText("Stored as"), "default extension .IMG is added");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  check(await uploadButton().isDisabled(), "upload disabled for a name not ending in .IMG");
+  await nameInput().fill("test");
+  await expect(dialog().getByText("Stored as TEST.IMG"), "default extension .IMG is added");
+  await uploadButton().click();
   await expect(page.getByTestId("upload-progress"), "upload progress bar shown");
   await shot(page, "06-uploading");
   await expect(row("floppy/TEST.IMG").getByText("1.41 MB"), "uploaded image is in the table with its size", 15000);
   await gone(dialog(), "upload dialog closed");
   await mock("slow=0");
 
-  // The same name again: asked before sending (known from the state).
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "test.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(737280, 1) });
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  // The same name again: said in the list, and asked before sending.
+  await chooseImages(img("test.img", 737280));
+  await expect(dialog().getByText(/Replaces the image that is there \(1\.41 MB\)/), "existing name: the list says it is replaced");
+  await uploadButton().click();
   await expect(alertDialog().getByText(/already exists/), "existing name: asks to replace");
   await alertDialog().getByRole("button", { name: "Replace" }).click();
   await expect(row("floppy/TEST.IMG").getByText("720 KB"), "replaced: the size is now 720 KB");
-  check(requests.some((q) => q === `PUT ${BASE}/api/images/floppy/TEST.IMG?overwrite=1`), "the retry used ?overwrite=1");
+  check(requests.some((q) => q === `PUT ${BASE}/api/images/floppy/TEST.IMG?overwrite=1`), "the upload used ?overwrite=1");
 
   // 409 with code "exists" from the server, which the page could not foresee (it
   // sees an old state) -> ask -> ?overwrite=1.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "race.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(737280, 1) });
+  await chooseImages(img("race.img", 737280));
   await freeze();
   const made = await direct("PUT", "/api/images/floppy/RACE.IMG", 737280);
   check(made[0] === 200, "RACE.IMG put on the card behind the page's back");
   const again = await direct("PUT", "/api/images/floppy/RACE.IMG", 737280);
   check(again[0] === 409 && again[1].code === "exists", `mock answers 409 with code "exists" for a name that exists (${JSON.stringify(again[1])})`);
   const before409 = requests.length;
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
-  await expect(alertDialog().getByText(/The board says: An image of that name exists/), '409 with code "exists": asks to replace, with the board\'s text');
+  await uploadButton().click();
+  await expect(alertDialog().getByText(/The board says: The name is already taken/), '409 with code "exists": asks to replace, with the board\'s text');
   await alertDialog().getByRole("button", { name: "Replace" }).click();
   await gone(dialog(), "409 path: upload finished after Replace");
   check(requests.slice(before409).some((q) => q.endsWith("/api/images/floppy/RACE.IMG?overwrite=1")), "409 path used ?overwrite=1");
@@ -260,58 +282,57 @@ try {
   await mock("slow=1");
   const other = direct("PUT", "/api/images/floppy/OTHER.IMG", 1474560);
   await until(async () => (await mock("")).receiving === "floppy/OTHER.IMG", "another client's upload is arriving");
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "nocode.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(163840, 1) });
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
-  await expect(dialog().getByText("The image is busy"), "409 without a code: the board's text is shown");
+  await chooseImages(img("nocode.img", 163840));
+  await uploadButton().click();
+  await expect(dialog().getByTestId("upload-error").getByText("The image is busy"), "409 without a code: the board's text is shown");
   check((await alertDialog().count()) === 0, "409 without a code: no question about replacing");
   check(!requests.some((q) => q.includes("/api/images/floppy/NOCODE.IMG?overwrite=1")), "409 without a code: nothing sent with ?overwrite=1");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog().getByRole("button", { name: "Try again" }), "a failed upload can be tried again");
+  await closeDialog();
   await mock("slow=0");
   check((await other)[0] === 200, "the other client's upload finished");
 
   // Server-side 400 (not a floppy size) is shown with the server's text.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "odd.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(100000, 1) });
+  await chooseImages(img("odd.img", 100000));
   await expect(dialog().getByText(/not a usual floppy size/), "odd size hint for a floppy");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await uploadButton().click();
   await expect(dialog().getByText("100000 bytes is not a standard floppy size"), "400 from the server is shown");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
 
   // A hard disk image that is not whole sectors is refused before it is sent.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "ragged.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(3 * 1024 * 1024 + 7, 1) });
-  await expect(dialog().getByTestId("bad-hd-size"), "ragged hard disk image: size problem shown");
-  check(await dialog().getByRole("button", { name: "Upload", exact: true }).isDisabled(), "upload disabled for a ragged hard disk image");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await chooseImages(img("ragged.img", 3 * 1024 * 1024 + 7));
+  await expect(dialog().getByTestId("upload-problem").getByText(/not a whole number of 512-byte sectors/), "ragged hard disk image: size problem shown");
+  check(await uploadButton().isDisabled(), "upload disabled for a ragged hard disk image");
+  await closeDialog();
 
   // The largest floppy size, 3.84 MB, is taken for a floppy.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "big384.img", mimeType: "application/octet-stream", buffer: Buffer.alloc(3932160, 1) });
-  check(await dialog().getByRole("radio", { name: /Floppy image/ }).isChecked(), "3.84 MB file defaults to floppy");
+  await chooseImages(img("big384.img", 3932160));
+  check((await kindSelect().inputValue()) === "floppy", "3.84 MB file is taken for a floppy");
   check((await dialog().getByText(/not a usual floppy size/).count()) === 0, "3.84 MB is a floppy size");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await uploadButton().click();
   await expect(row("floppy/BIG384.IMG").getByText("3.75 MB"), "the mock takes a 3.84 MB floppy image");
 
-  // 3 MB file defaults to hard disk; 507 when the card is full.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles({ name: "big.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(3 * 1024 * 1024, 1) });
-  check(await dialog().getByRole("radio", { name: /Hard disk image/ }).isChecked(), "3 MB file defaults to hard disk");
-  check((await dialog().locator("#up-name").inputValue()) === "BIG.IMG", "the proposed name ends in .IMG (BIG.IMG)");
+  // 3 MB file is taken for a hard disk; 507 when the card is full.
+  await chooseImages(img("big.bin", 3 * 1024 * 1024));
+  check((await kindSelect().inputValue()) === "hdd", "3 MB file is taken for a hard disk");
+  check((await nameInput().inputValue()) === "BIG.IMG", "the proposed name ends in .IMG (BIG.IMG)");
+  await expect(queue().getByText("3 MB → Hard disk"), "a hard disk image chosen among the floppies goes to the hard disks");
   await mock("free=1000");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await expect(dialog().getByText(/The card has only 1000 B free/), "too little room is said before sending");
+  await uploadButton().click();
   await expect(dialog().getByText("Not enough space on the SD card"), "507 from the server is shown");
   await mock("free=");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
 
   // A file over 64 MB goes in parts of 32 MB, one progress bar over all of them.
+  await goTop("hdd");
+  await expect(row("hdd/GAMES.IMG"), "the hard disk images are shown");
   const partPuts = (name) => requests.filter((q) => q.startsWith(`PUT ${BASE}/api/images/hdd/${name}?offset=`));
   const dropped = () => requests.filter((q) => q === `DELETE ${BASE}/api/upload`).length;
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  check(await dialog().getByRole("radio", { name: /Hard disk image/ }).isChecked(), "65 MB file defaults to hard disk");
-  await expect(dialog().getByTestId("hd-limit").getByText("up to 128 GB on this card"), "upload: largest hard disk image on this card (128 GB on exFAT)");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await chooseImages(PARTS_FILE);
+  check((await kindSelect().inputValue()) === "hdd", "65 MB file is taken for a hard disk");
+  await expect(dialog().getByTestId("hd-limit").getByText("hard disk images go up to 128 GB on this card"), "upload: largest hard disk image on this card (128 GB on exFAT)");
+  await uploadButton().click();
   await expect(row("hdd/PARTS.IMG").getByText("65 MB"), "65 MB image uploaded in parts is in the table", 30000);
   await gone(dialog(), "upload in parts: dialog closed");
   let pp = partPuts("PARTS.IMG").map((q) => q.split("?")[1]);
@@ -327,9 +348,8 @@ try {
   check(last?.sha256 === PARTS_SHA, "the bytes of the three parts arrived in the file's order (SHA-256)");
 
   // Replacing in parts: overwrite=1 goes on every part.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await chooseImages(PARTS_FILE);
+  await uploadButton().click();
   await alertDialog().getByRole("button", { name: "Replace" }).click();
   await gone(dialog(), "replace in parts: finished", 30000);
   pp = partPuts("PARTS.IMG").slice(3);
@@ -341,13 +361,12 @@ try {
   // Cancel during the first part: the board drops it when the connection breaks, and
   // is not sent DELETE /api/upload (no part of this upload was accepted).
   await mock("slow=1");
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  await dialog().locator("#up-name").fill("CANCEL");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await chooseImages(PARTS_FILE);
+  await nameInput().fill("CANCEL");
+  await uploadButton().click();
   await expect(page.getByTestId("upload-progress"), "upload in parts: progress shown");
   await until(async () => (await mock("")).receiving === "hdd/CANCEL.IMG", "the mock is receiving the first part");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
   await gone(dialog(), "cancelled in the first part: dialog closed");
   await until(async () => (await mock("")).receiving === null, "cancelled in the first part: the mock saw the connection break");
   await page.waitForTimeout(500);
@@ -356,12 +375,11 @@ try {
   check(partPuts("CANCEL.IMG").length === 1, "cancelled in the first part: no further part was sent");
 
   // Cancel during the second part: the board took the first, and is told to drop it.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  await dialog().locator("#up-name").fill("CANCEL2");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await chooseImages(PARTS_FILE);
+  await nameInput().fill("CANCEL2");
+  await uploadButton().click();
   await until(() => partPuts("CANCEL2.IMG").length === 2, "the second part is on its way", 60000);
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
   await gone(dialog(), "cancelled in the second part: dialog closed");
   await until(() => dropped() === 1, "cancelled in the second part: DELETE /api/upload sent");
   await until(async () => (await mock("")).upload === null, "cancelled: the mock dropped the upload");
@@ -371,33 +389,31 @@ try {
 
   // A later part fails on the board (500): the error is shown, DELETE /api/upload sent.
   await mock("partfail=2");
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  await dialog().locator("#up-name").fill("FAIL2");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
+  await chooseImages(PARTS_FILE);
+  await nameInput().fill("FAIL2");
+  await uploadButton().click();
   await expect(dialog().getByText("Read or write error"), "second part fails: the board's 500 text is shown", 30000);
   await until(() => dropped() === 2, "second part fails: DELETE /api/upload sent");
   check(partPuts("FAIL2.IMG").length === 2, "second part fails: the third part was not sent");
   check((await mock("")).upload === null, "second part fails: the mock dropped the upload");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
   await mock("partfail=0");
 
   // The first part is refused (the name exists, which the page did not know) while
   // another client's upload in parts is in progress: that one is not ours to drop.
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(PARTS_FILE);
-  await dialog().locator("#up-name").fill("TAKEN");
+  await chooseImages(PARTS_FILE);
+  await nameInput().fill("TAKEN");
   await freeze();
   await direct("PUT", "/api/images/hdd/TAKEN.IMG", 2064384);
   const theirs = await direct("PUT", "/api/images/hdd/THEIRS.IMG?offset=0&total=4128768", 2064384);
   check(theirs[0] === 200 && theirs[1].received === 2064384, "another client's upload in parts is in progress");
-  await dialog().getByRole("button", { name: "Upload", exact: true }).click();
-  await expect(alertDialog().getByText(/The board says: An image of that name exists/), 'first part refused with code "exists": asks to replace');
+  await uploadButton().click();
+  await expect(alertDialog().getByText(/The board says: The name is already taken/), 'first part refused with code "exists": asks to replace');
   check(partPuts("TAKEN.IMG").length === 1, "first part refused: one part was sent");
   check(dropped() === 2, "first part refused: no DELETE /api/upload");
   check((await mock("")).upload?.id === "hdd/THEIRS.IMG", "first part refused: the other client's upload is still in progress");
   await alertDialog().getByRole("button", { name: "Cancel" }).click();
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await closeDialog();
   await thaw();
 
   // The mock's rules for parts, as the board's (web.c).
@@ -420,6 +436,238 @@ try {
   const whole = await direct("PUT", "/api/images/floppy/WHOLE.IMG", 163840);
   check(whole[0] === 200 && (await mock("")).upload === null, "a whole upload drops an unfinished upload in parts");
 
+  // ---- Folders ---------------------------------------------------------------
+  step = "folders";
+  console.log("Folders");
+  const moves = () => requests.filter((q) => q === `POST ${BASE}/api/move`).length;
+  const box = (name) => page.getByRole("checkbox", { name: `Select ${name}`, exact: true });
+  await folderRow("hdd/WIN").getByRole("link").click();
+  await expect(row("hdd/WIN/WIN95.IMG").getByText("256 MB"), "entered the folder: its image is listed");
+  check(page.url().endsWith("#/images/hdd/WIN"), "the folder is in the URL hash");
+  await expect(folderRow("hdd/WIN/OLD").getByText("empty"), "a folder in the folder, empty");
+  await expect(page.getByRole("navigation", { name: "Folder" }).getByText("WIN"), "breadcrumb shows the folder");
+
+  // New folder.
+  await page.getByRole("button", { name: "New folder" }).click();
+  await dialog().locator("#name-field").fill("my.dir");
+  await expect(dialog().getByText("Folder names have no dot"), "new folder: a dot is refused");
+  await dialog().locator("#name-field").fill("old");
+  await expect(dialog().getByText("OLD already exists"), "new folder: a name that is taken is refused");
+  await dialog().locator("#name-field").fill("tools");
+  await dialog().getByRole("button", { name: "Make folder" }).click();
+  await expect(folderRow("hdd/WIN/TOOLS"), "new folder is listed");
+
+  // Several images at once: each to the place of its kind.
+  await mock("slow=1");
+  await chooseImages([img("a.img", 2064384), img("b.img", 2064384, 2), img("c.img", 163840, 3)]);
+  await expect(dialog().getByText("Upload 3 disk images"), "three files chosen at once");
+  const kinds = await queue().locator("select").evaluateAll((els) => els.map((e) => e.value));
+  check(kinds.join() === "hdd,hdd,floppy", `kinds proposed from the sizes (${kinds.join(" ")})`);
+  await expect(queue().getByText("1.97 MB → Hard disk / WIN").first(), "hard disk images go into the folder shown");
+  await expect(queue().getByText("160 KB → Floppy"), "the floppy image goes to the floppies");
+  await nameInput(1).fill("A");
+  await expect(dialog().getByText("The same name is used twice").first(), "the same name twice in the list is refused");
+  await nameInput(1).fill("B");
+  await shot(page, "06e-upload-many");
+  await uploadButton().click();
+  await expect(page.getByTestId("upload-progress"), "many: progress shown");
+  await expect(row("hdd/WIN/B.IMG"), "many: the images are in the folder", 20000);
+  await expect(row("hdd/WIN/A.IMG"), "many: both of them");
+  await gone(dialog(), "many: dialog closed when all are in");
+  await expect(page.getByText("3 images uploaded"), "many: the number uploaded is said");
+  check(await hasImage("floppy/C.IMG"), "many: the floppy image is among the floppies");
+  await mock("slow=0");
+
+  // Three files, the second refused by the board: the third still goes, the dialog stays.
+  await chooseImages([img("q1.img", 2064384), img("q2.img", 100000), img("q3.img", 2064384)]);
+  await kindSelect(1).selectOption("floppy");
+  await uploadButton().click();
+  await expect(dialog().getByText("100000 bytes is not a standard floppy size"), "three files, one refused: its error is shown");
+  await expect(row("hdd/WIN/Q3.IMG"), "the file after the refused one was still uploaded");
+  check((await dialog().count()) === 1, "the dialog stays open with the failure");
+  check(!requests.some((q) => q.includes("/Q2.IMG?overwrite=1")), "nothing was sent with ?overwrite=1");
+  await closeDialog();
+  for (const n of ["Q1", "Q3"]) await page.evaluate((id) => fetch(`/api/images/${id}`, { method: "DELETE" }), `hdd/WIN/${n}.IMG`);
+  await gone(row("hdd/WIN/Q3.IMG"), "the two test images are deleted again");
+
+  // An image in a folder is browsed like any other; the address survives a reload.
+  await row("hdd/WIN/WIN95.IMG").getByRole("link", { name: /Browse/ }).click();
+  await entry("WINDOWS").getByRole("link").click();
+  await expect(entry("WIN.COM"), "browse: a folder inside an image that is in a folder");
+  check(page.url().endsWith("#/browse/hdd/WIN/WIN95.IMG/WINDOWS"), `the address names image and folder (${page.url().split("#")[1]})`);
+  await page.reload();
+  await expect(entry("WIN.COM"), "and is read back from the address after a reload");
+  await page.goto(BASE + "/#/images/hdd/WIN");
+  await expect(row("hdd/WIN/WIN95.IMG"), "back in the folder of images");
+
+  // By drag and drop.
+  const imgDrop = await page.evaluateHandle(() => {
+    const d = new DataTransfer();
+    d.items.add(new File([new Uint8Array(2064384)], "dropped.img"));
+    d.items.add(new File([new Uint8Array(2064384)], "dropped2.img"));
+    return d;
+  });
+  await page.getByTestId("image-dropzone").dispatchEvent("dragover", { dataTransfer: imgDrop });
+  await expect(page.getByText("Drop to upload"), "drop zone reacts to dragged files");
+  await page.getByTestId("image-dropzone").dispatchEvent("drop", { dataTransfer: imgDrop });
+  await expect(dialog().getByText("Upload 2 disk images"), "dropped files open the upload dialog");
+  await closeDialog();
+
+  // Select two, move them into a folder.
+  await box("A.IMG").check();
+  await box("B.IMG").check();
+  await expect(page.getByTestId("selection").getByText("2 selected"), "two images selected");
+  await page.getByTestId("selection").getByRole("button", { name: "Move to…" }).click();
+  await expect(dialog().getByTestId("move-target").getByText("Hard disk / WIN"), "move: starts where the images are");
+  check(await dialog().getByRole("button", { name: "Move here" }).isDisabled(), "move: the folder they are in is no target");
+  await dialog().getByTestId("move-picker").getByRole("button", { name: "TOOLS" }).click();
+  await expect(dialog().getByTestId("move-target").getByText("Hard disk / WIN / TOOLS"), "move: walked into TOOLS");
+  await shot(page, "06f-move");
+  const movesBefore = moves();
+  await dialog().getByRole("button", { name: "Move here" }).click();
+  await gone(row("hdd/WIN/A.IMG"), "moved images left the folder");
+  check(moves() === movesBefore + 2, "two POST /api/move");
+  await expect(folderRow("hdd/WIN/TOOLS").getByText("2 images"), "the folder now counts two images");
+  check((await page.getByTestId("selection").count()) === 0, "the selection is cleared after the move");
+  await folderRow("hdd/WIN/TOOLS").getByRole("link").click();
+  await expect(row("hdd/WIN/TOOLS/A.IMG"), "the moved images are in TOOLS");
+
+  // Rename an image, then its folder.
+  await row("hdd/WIN/TOOLS/A.IMG").getByRole("button", { name: "Rename A.IMG" }).click();
+  check((await dialog().locator("#name-field").inputValue()) === "A.IMG", "rename: starts with the name it has");
+  await dialog().locator("#name-field").fill("B.IMG");
+  await expect(dialog().getByText("B.IMG already exists"), "rename: a name that is taken is refused");
+  await dialog().locator("#name-field").fill("first");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(row("hdd/WIN/TOOLS/FIRST.IMG"), "renamed image is listed (.IMG added)");
+  await page.getByRole("navigation", { name: "Folder" }).getByRole("link", { name: "WIN" }).click();
+  await folderRow("hdd/WIN/TOOLS").getByRole("button", { name: "Rename TOOLS" }).click();
+  await dialog().locator("#name-field").fill("util");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(folderRow("hdd/WIN/UTIL").getByText("2 images"), "renamed folder keeps its images");
+  check(await hasImage("hdd/WIN/UTIL/FIRST.IMG"), "the images' ids follow the folder");
+
+  // An image in a folder goes into a drive; the folders above it are then held.
+  const nested = await page.evaluate(async () => {
+    const res = await fetch("/api/drive/d", { method: "PUT", body: JSON.stringify({ image: "hdd/WIN/UTIL/FIRST.IMG" }) });
+    return res.status;
+  });
+  check(nested === 200, "an image in a folder can be put in a drive");
+  await until(async () => await box("UTIL").isDisabled(), "a folder with an image in a drive cannot be selected");
+  check(await folderRow("hdd/WIN/UTIL").getByRole("button", { name: "Delete UTIL" }).isDisabled(), "nor deleted");
+  const heldMove = await page.evaluate(async () => {
+    const res = await fetch("/api/move", { method: "POST", body: JSON.stringify({ from: "hdd/WIN", to: "hdd/WINDOWS" }) });
+    return [res.status, (await res.json()).error];
+  });
+  check(heldMove[0] === 409, `mock answers 409 for moving a folder above an image in a drive (${heldMove[1]})`);
+  await page.getByRole("link", { name: "Drives", exact: true }).click();
+  await expect(page.getByTestId("drive-d").getByText("SD hard disk · WIN/UTIL"), "the drive card says which folder the image is in");
+  await page.evaluate(() => fetch("/api/drive/d", { method: "PUT", body: JSON.stringify({ image: null }) }));
+  await page.goto(BASE + "/#/images/hdd/WIN");
+  await until(async () => (await box("UTIL").count()) === 1 && !(await box("UTIL").isDisabled()), "detached: the folder can be selected again");
+
+  // The API's refusals.
+  const api = (method, path, body) =>
+    page.evaluate(
+      async ([m, p, b]) => {
+        const res = await fetch(p, { method: m, body: b ? JSON.stringify(b) : undefined });
+        const j = await res.json();
+        return [res.status, j.error ?? "", j.code ?? ""];
+      },
+      [method, path, body],
+    );
+  let a = await api("POST", "/api/move", { from: "hdd/WIN/WIN95.IMG", to: "floppy/WIN95.IMG" });
+  check(a[0] === 400, `a hard disk image does not move to the floppies (${a[1]})`);
+  a = await api("POST", "/api/move", { from: "hdd/WIN", to: "hdd/WIN/UTIL/WIN" });
+  check(a[0] === 400, "a folder does not move into itself");
+  a = await api("POST", "/api/move", { from: "hdd/WIN/WIN95.IMG", to: "hdd/GAMES.IMG" });
+  check(a[0] === 409 && a[2] === "exists", "a move onto an image that is there: 409 with code exists");
+  a = await api("POST", "/api/move", { from: "builtin/HD.IMG", to: "hdd/HD.IMG" });
+  check(a[0] === 400, "built-in images do not move");
+  a = await api("POST", "/api/folders", { path: "hdd/A/B" });
+  check(a[0] === 404, "a folder in a folder that is not there: 404");
+  a = await api("POST", "/api/folders", { path: "hdd/lower" });
+  check(a[0] === 400, "a folder name in lower case: 400");
+  a = await api("POST", "/api/folders", { path: "hdd/WIN/UTIL/A" });
+  const deep = [a[0], (await api("POST", "/api/folders", { path: "hdd/WIN/UTIL/A/B" }))[0], (await api("POST", "/api/folders", { path: "hdd/WIN/UTIL/A/B/C" }))[0]];
+  check(deep.join() === "200,200,400", `folders go four deep and no deeper (${deep.join(" ")})`);
+  a = await api("POST", "/api/move", { from: "hdd/WIN/UTIL", to: "hdd/WIN/OLD/UTIL" });
+  check(a[0] === 400, `a move that would put folders five deep is refused (${a[1]})`);
+  a = await api("DELETE", "/api/folders/hdd/WIN");
+  check(a[0] === 409, "a folder that is not empty is not deleted without recursive=1");
+  a = await api("POST", "/api/images", { name: "X.IMG", size_mb: 32, kind: "empty", folder: "hdd/NOPE" });
+  check(a[0] === 404, "create in a folder that is not there: 404");
+  a = await api("PUT", "/api/images/hdd/NOPE/X.IMG");
+  check(a[0] === 404 || a[0] === 400, "upload into a folder that is not there is refused");
+
+  // Create a hard disk in the folder shown.
+  await page.getByRole("button", { name: "Create hard disk" }).click();
+  await expect(dialog().getByText(/stored on the SD card in Hard disk \/ WIN\./), "create: says the folder it goes into");
+  await dialog().locator("#new-name").fill("inwin");
+  await dialog().locator("#new-size").selectOption("32");
+  await dialog().getByRole("button", { name: "Create", exact: true }).click();
+  await expect(dialog().getByTestId("job").getByText("Created"), "create in a folder: job finished", 15000);
+  await dialog().getByRole("button", { name: "Close" }).first().click();
+  await expect(row("hdd/WIN/INWIN.IMG").getByText("32 MB"), "the new disk is in the folder");
+
+  // Select everything in the folder and delete it.
+  await page.getByRole("checkbox", { name: "Select all" }).check();
+  await expect(page.getByTestId("selection").getByText("4 selected"), "select all: two folders and two images");
+  await page.getByTestId("selection").getByRole("button", { name: "Delete" }).click();
+  await expect(alertDialog().getByText("Delete 2 images and 2 folders?"), "delete selected: says what goes");
+  await expect(alertDialog().getByText(/with the 2 images and 2 folders in the folders/), "delete selected: and what is in the folders");
+  await shot(page, "06g-delete-many");
+  await alertDialog().getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByTestId("no-images").getByText("This folder is empty."), "everything selected was deleted");
+  check(requests.some((q) => q === `DELETE ${BASE}/api/folders/hdd/WIN/UTIL?recursive=1`), "folders deleted with ?recursive=1");
+  check(!(await hasImage("hdd/WIN/UTIL/FIRST.IMG")), "the images in the deleted folders are gone");
+
+  // A folder the page takes for empty and which is not (an image arrived since the
+  // page last looked): asked for without recursive, so the board refuses and nothing goes.
+  await goTop("hdd");
+  await expect(folderRow("hdd/WIN").getByText("empty"), "the folder is shown as empty");
+  await freeze();
+  check((await direct("PUT", "/api/images/hdd/WIN/LATE.IMG", 2064384))[0] === 200, "an image arrives in it behind the page's back");
+  await folderRow("hdd/WIN").getByRole("button", { name: "Delete WIN" }).click();
+  await expect(alertDialog().getByText("The empty folder is deleted from the SD card."), "delete an empty folder: asks first");
+  await alertDialog().getByRole("button", { name: "Delete" }).click();
+  await expect(page.locator('[data-toast="error"]').getByText("The folder is not empty"), "not empty after all: the board's refusal is shown");
+  check(requests.some((q) => q === `DELETE ${BASE}/api/folders/hdd/WIN`), "a folder shown as empty is deleted without ?recursive=1");
+  check(await hasImage("hdd/WIN/LATE.IMG"), "the image the page did not know of is still there");
+  await thaw();
+  await expect(folderRow("hdd/WIN").getByText("1 image"), "the page now shows what is in the folder");
+
+  // Several things, one of which the board refuses: what went is said, and what did not.
+  await freeze();
+  await mock("busy=hdd/WORK.IMG");
+  await box("WORK.IMG").check();
+  await box("WIN31.IMG").check();
+  await page.getByTestId("selection").getByRole("button", { name: "Move to…" }).click();
+  await dialog().getByTestId("move-picker").getByRole("button", { name: "WIN" }).click();
+  await dialog().getByRole("button", { name: "Move here" }).click();
+  await expect(dialog().getByText("WORK.IMG: The image is busy"), "move of two, one refused: the dialog stays and names it");
+  await expect(page.locator('[data-toast="success"]').getByText("1 item moved to Hard disk / WIN"), "and says what was moved");
+  check(await hasImage("hdd/WIN/WIN31.IMG") && await hasImage("hdd/WORK.IMG"), "one moved, the refused one is where it was");
+  await dialog().getByRole("button", { name: "Close" }).first().click();
+  await mock("idle=hdd/WORK.IMG");
+  await thaw();
+  await expect(row("hdd/WORK.IMG"), "the list is as the board has it");
+
+  // A folder with a file in it that is no image: its images go, the folder stays, and
+  // the board says why.
+  await mock("foreign=hdd/WIN");
+  await folderRow("hdd/WIN").getByRole("button", { name: "Delete WIN" }).click();
+  await alertDialog().getByRole("button", { name: "Delete everything" }).click();
+  await expect(page.locator('[data-toast="error"]').getByText(/holds files that are not images/), "a folder with other files: the board's text is shown");
+  await expect(folderRow("hdd/WIN").getByText("empty"), "its images are gone, the folder is still listed");
+
+  // A folder that is not there.
+  await page.goto(BASE + "/#/images/hdd/NOPE");
+  await expect(page.getByTestId("no-folder").getByText("hdd/NOPE"), "unknown folder in the hash is reported");
+  await page.getByTestId("no-folder").getByRole("link", { name: "Go to the top folder" }).click();
+  await expect(row("hdd/GAMES.IMG"), "and there is a way back");
+
+  step = "images";
   // A FAT32 card: images stop at 4 GB, and the page says so before the board has to.
   const sizeOption = (mb) => dialog().locator(`#new-size option[value="${mb}"]`);
   await mock("fs=fat32");
@@ -442,17 +690,16 @@ try {
   });
   check(r413[0] === 413 && /exFAT/.test(r413[1]), `mock answers 413 for 4 GB on FAT32 (${r413[1]})`);
   await dialog().getByRole("button", { name: "Cancel" }).click();
-  await page.getByRole("button", { name: "Upload image" }).click();
-  await dialog().locator("#up-file").setInputFiles(HUGE_FILE);
-  await expect(dialog().getByTestId("bad-hd-size").getByText(/FAT32 holds files up to 4 GB/), "FAT32 card: a 5 GB file is refused, with the reason");
-  await expect(dialog().getByTestId("hd-limit").getByText("up to 4 GB on this card"), "FAT32 card: upload says 4 GB at most");
-  check(await dialog().getByRole("button", { name: "Upload", exact: true }).isDisabled(), "FAT32 card: upload disabled for the 5 GB file");
+  await chooseImages(HUGE_FILE);
+  await expect(dialog().getByTestId("upload-problem").getByText(/FAT32 holds files up to 4 GB/), "FAT32 card: a 5 GB file is refused, with the reason");
+  await expect(dialog().getByTestId("hd-limit").getByText("hard disk images go up to 4 GB on this card"), "FAT32 card: upload says 4 GB at most");
+  check(await uploadButton().isDisabled(), "FAT32 card: upload disabled for the 5 GB file");
 
   // The same on exFAT: the 5 GB file can go, the big sizes can be chosen.
   await mock("fs=exfat");
-  await gone(dialog().getByTestId("bad-hd-size"), "exFAT card: the 5 GB file is accepted");
-  check(!(await dialog().getByRole("button", { name: "Upload", exact: true }).isDisabled()), "exFAT card: upload enabled for the 5 GB file");
-  await dialog().getByRole("button", { name: "Cancel" }).click();
+  await gone(dialog().getByTestId("upload-problem"), "exFAT card: the 5 GB file is accepted");
+  check(!(await uploadButton().isDisabled()), "exFAT card: upload enabled for the 5 GB file");
+  await closeDialog();
   await gone(page.getByTestId("sd-fs-note"), "exFAT card: the note is gone");
   await page.getByRole("button", { name: "Create hard disk" }).click();
   check(!(await sizeOption(4096).isDisabled()) && !(await sizeOption(32768).isDisabled()), "exFAT card: 4 GB and up can be chosen");
@@ -508,17 +755,21 @@ try {
   await expect(page.getByTestId("job-error"), "failed job stays visible on the Images page");
 
   // Delete.
+  await goTop("floppy");
   await row("floppy/TEST.IMG").getByRole("button", { name: /Delete/ }).click();
   await expect(alertDialog().getByText(/cannot be undone/), "delete asks first");
   await alertDialog().getByRole("button", { name: "Delete" }).click();
   await gone(row("floppy/TEST.IMG"), "deleted image left the table");
+  await goTop("hdd");
+  await expect(row("hdd/GAMES.IMG"), "back among the hard disk images");
 
   // No SD card.
   await mock("sd=0");
   await expect(page.getByTestId("no-sd"), "no-SD notice shown");
-  check(await page.getByRole("button", { name: "Upload image" }).isDisabled(), "upload disabled without a card");
+  check(await page.getByRole("button", { name: "Upload images" }).isDisabled(), "upload disabled without a card");
   check(await page.getByRole("button", { name: "Create hard disk" }).isDisabled(), "create disabled without a card");
   await gone(row("hdd/GAMES.IMG"), "SD images are gone from the table");
+  check(await page.getByRole("button", { name: "New folder" }).isDisabled(), "no new folder without a card");
   await shot(page, "08-no-sd");
   await mock("sd=1");
   await expect(row("hdd/GAMES.IMG"), "SD images are back");
@@ -526,7 +777,7 @@ try {
   // A card that is mounted, but the board could not read which file system it has.
   await mock("fs=unknown");
   await expect(page.getByTestId("sd-fs-unknown").getByText(/could not read the SD card's file system.*Check the card and restart the board/), "file system unknown: said so, with what to do");
-  check(await page.getByRole("button", { name: "Upload image" }).isDisabled(), "file system unknown: upload disabled");
+  check(await page.getByRole("button", { name: "Upload images" }).isDisabled(), "file system unknown: upload disabled");
   check(await page.getByRole("button", { name: "Create hard disk" }).isDisabled(), "file system unknown: create disabled");
   check((await page.getByTestId("sd-fs").count()) === 0 && (await page.getByTestId("sd-fs-note").count()) === 0, "file system unknown: no file system named, no exFAT note");
   check((await page.getByText(/Too big for the emulated drive/).count()) === 0, 'file system unknown: nothing is called "too big"');
@@ -538,19 +789,19 @@ try {
   await shot(page, "08a-fs-unknown");
   await mock("fs=exfat");
   await gone(page.getByTestId("sd-fs-unknown"), "file system known again: the message is gone");
-  check(!(await page.getByRole("button", { name: "Upload image" }).isDisabled()), "file system known again: upload enabled");
+  check(!(await page.getByRole("button", { name: "Upload images" }).isDisabled()), "file system known again: upload enabled");
 
   // A note about a card that is mounted and usable (sd.error with state ok).
   await mock("sderror=" + encodeURIComponent("An upload that broke off left the image it was replacing as HDD/RESCUE0.IMG"));
   await expect(page.getByTestId("sd-error").getByText(/left the image it was replacing as HDD\/RESCUE0\.IMG/), "sd.error with state ok: the note is shown");
-  check(!(await page.getByRole("button", { name: "Upload image" }).isDisabled()), "sd.error with state ok: upload stays enabled");
+  check(!(await page.getByRole("button", { name: "Upload images" }).isDisabled()), "sd.error with state ok: upload stays enabled");
   await mock("sderror=");
   await gone(page.getByTestId("sd-error"), "the note goes when the board drops it");
 
   // A card that cannot be read: said so, and formatted only after a confirmation.
   await mock("unreadable=1");
   await expect(page.getByTestId("sd-unreadable"), "unreadable card: notice shown");
-  check(await page.getByRole("button", { name: "Upload image" }).isDisabled(), "upload disabled with an unreadable card");
+  check(await page.getByRole("button", { name: "Upload images" }).isDisabled(), "upload disabled with an unreadable card");
   check(await page.getByRole("button", { name: "Create hard disk" }).isDisabled(), "create disabled with an unreadable card");
   const formats = () => requests.filter((q) => q === `POST ${BASE}/api/sd/format`).length;
   await page.getByTestId("sd-format").click();
@@ -577,7 +828,7 @@ try {
   await expect(page.getByTestId("sd-formatting"), "second format: notice shown");
   await gone(page.getByTestId("sd-formatting"), "formatting finished", 15000);
   await gone(page.getByTestId("sd-unreadable"), "formatted: the notice is gone");
-  check(!(await page.getByRole("button", { name: "Upload image" }).isDisabled()), "upload enabled after the format");
+  check(!(await page.getByRole("button", { name: "Upload images" }).isDisabled()), "upload enabled after the format");
   await gone(row("hdd/GAMES.IMG"), "the formatted card has no images");
   check(formatBodies[1] === '{"confirm":"erase","fs":"fat32"}', `choosing FAT32 sends fat32 (${formatBodies[1]})`);
   await expect(page.getByTestId("sd-fs").getByText("FAT32"), "the card comes back as FAT32");
@@ -587,7 +838,7 @@ try {
   });
   check(badFs === 400, `mock answers 400 for another file system (${badFs})`);
   await mock("reset=1");
-  await page.reload();
+  await page.goto(BASE + "/#/images/hdd");
 
   // ---- Browse ----------------------------------------------------------------
   step = "browse";
@@ -610,9 +861,9 @@ try {
 
   // New folder.
   await page.getByRole("button", { name: "New folder" }).click();
-  await dialog().locator("#dir-name").fill("toolongname");
+  await dialog().locator("#name-field").fill("toolongname");
   await expect(dialog().getByText("At most 8 characters before the dot"), "new folder: invalid name reported");
-  await dialog().locator("#dir-name").fill("newdir");
+  await dialog().locator("#name-field").fill("newdir");
   await dialog().getByRole("button", { name: "Make folder" }).click();
   await expect(entry("NEWDIR"), "new folder is listed");
   const order = await page.locator("[data-testid^=entry-]").evaluateAll((els) => els.map((e) => e.dataset.testid));
@@ -644,6 +895,43 @@ try {
   check(content === "hello from the browser\r\n", "the mock got the bytes that were sent");
   const today = new Date().toISOString().slice(0, 4);
   await expect(entry("TWIN.TXT").getByRole("cell", { name: new RegExp(`^${today}-`) }), "uploaded file carries the date set by POST /api/time");
+
+  // Select two entries and move them into a folder; rename one there; delete both.
+  const renames = () => requests.filter((q) => q.startsWith(`POST ${BASE}/api/rename/hdd/WORK.IMG?`));
+  const pick = (name) => page.getByRole("checkbox", { name: `Select ${name}`, exact: true });
+  await pick("HELLOWOR.TXT").check();
+  await pick("NOTES.MAR").check();
+  await pick("SRC").check();
+  await expect(page.getByTestId("selection").getByText("3 selected"), "three entries selected");
+  await page.getByTestId("selection").getByRole("button", { name: "Move to…" }).click();
+  await expect(dialog().getByTestId("move-target").getByText("WORK.IMG"), "move: starts in the folder shown");
+  check(await dialog().getByTestId("move-picker").getByRole("button", { name: "SRC" }).isDisabled(), "move: a folder that is moved is no target");
+  await dialog().getByTestId("move-picker").getByRole("button", { name: "NEWDIR" }).click();
+  await dialog().getByRole("button", { name: "Move here" }).click();
+  await gone(entry("NOTES.MAR"), "moved entries left the folder");
+  check(renames().length === 3 && renames().some((q) => q.endsWith("path=%2FHELLOWOR.TXT&to=%2FNEWDIR%2FHELLOWOR.TXT")), "three POST /api/rename, from and to URL-encoded");
+  await entry("NEWDIR").getByRole("link").click();
+  await expect(entry("SRC"), "the folder moved with the files");
+  await entry("HELLOWOR.TXT").getByRole("button", { name: "Rename HELLOWOR.TXT" }).click();
+  await dialog().locator("#name-field").fill("NOTES.MAR");
+  await expect(dialog().getByText("NOTES.MAR already exists"), "rename: a name that is taken is refused");
+  await dialog().locator("#name-field").fill("hi.txt");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(entry("HI.TXT").getByText("24 B"), "renamed file is listed");
+  const kept = await page.evaluate(async () => (await fetch("/api/file/hdd/WORK.IMG?path=%2FNEWDIR%2FHI.TXT")).text());
+  check(kept === "hello from the browser\r\n", "a moved and renamed file keeps its content");
+  const selfMove = await page.evaluate(async () => {
+    const res = await fetch("/api/rename/hdd/WORK.IMG?path=%2FNEWDIR&to=%2FNEWDIR%2FSRC%2FNEWDIR", { method: "POST" });
+    return res.status;
+  });
+  check(selfMove === 400, "mock answers 400 for a folder moved into itself");
+  await page.getByRole("checkbox", { name: "Select all" }).check();
+  await page.getByTestId("selection").getByRole("button", { name: "Delete" }).click();
+  await expect(alertDialog().getByText("Delete 3 items?"), "delete selected: asks first");
+  await alertDialog().getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByText("This folder is empty."), "the selected entries are deleted");
+  await page.getByRole("navigation", { name: "Folder" }).getByRole("link", { name: "WORK.IMG" }).click();
+  await expect(entry("TWIN.TXT"), "back in the top folder");
 
   // Upload by drag and drop; the existing name is replaced.
   const dt = await page.evaluateHandle(() => {
@@ -736,7 +1024,7 @@ try {
   p2.on("pageerror", (e) => problems.push(`[phone] page error: ${e.message}`));
   for (const [hash, name, probe] of [
     ["#/drives", "20-phone-drives", "drive-a"],
-    ["#/images", "21-phone-images", "image-hdd/GAMES.IMG"],
+    ["#/images/hdd", "21-phone-images", "image-hdd/GAMES.IMG"],
     ["#/browse/hdd/GAMES.IMG/GAMES", "22-phone-browse", "entry-KEEN"],
   ]) {
     await p2.goto(BASE + "/" + hash);
@@ -761,7 +1049,7 @@ try {
   check(statics.sort().join() === [`${BASE}/`, `${BASE}/app.css`, `${BASE}/app.js`].join(), `static files fetched: ${statics.map((u) => u.slice(BASE.length)).join(" ")}`);
   // 4xx answers (and the 500 of the failed part) provoked on purpose are logged by
   // Chrome as console errors.
-  const real = problems.filter((t) => !/Failed to load resource: the server responded with a status of (400|409|413|500|507)/.test(t));
+  const real = problems.filter((t) => !/Failed to load resource: the server responded with a status of (400|404|409|413|500|507)/.test(t));
   check(real.length === 0, `no console errors or warnings (${problems.length - real.length} expected 4xx and 500 network lines ignored)`);
   for (const t of real) console.log("       " + t);
 } catch (e) {

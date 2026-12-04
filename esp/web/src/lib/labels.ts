@@ -2,10 +2,24 @@ import type { DiskImage, SdFs } from "@/lib/api";
 
 export const kindLabel = (im: DiskImage) => (im.kind === "hd" ? "Hard disk" : "Floppy");
 
+/** The folders an image lies in below floppy or hdd: "DOS/GAMES", or "" for none. */
+export function subFolder(im: DiskImage): string {
+  const i = im.folder.indexOf("/");
+  return i < 0 ? "" : im.folder.slice(i + 1);
+}
+
+/** "Built-in", "SD hard disk", "SD hard disk · DOS/GAMES" */
 export function whereLabel(im: DiskImage): string {
   if (im.dir === "builtin") return "Built-in";
-  return im.dir === "hdd" ? "SD hard disk" : "SD floppy";
+  const sub = subFolder(im);
+  return (im.dir === "hdd" ? "SD hard disk" : "SD floppy") + (sub ? ` · ${sub}` : "");
 }
+
+/** What the board takes as a hard disk image: 4 cylinders at least (and state.sd.max_image
+ *  at most), whole sectors. */
+export const HD_MIN = 4 * 1008 * 512;
+export const MB = 1024 * 1024;
+export const FS_UNKNOWN = "The board could not read the SD card's file system";
 
 /** The floppy sizes the board takes (misc.c, fmt[]): sectors per track, tracks, heads. */
 const FLOPPY_FORMATS = [

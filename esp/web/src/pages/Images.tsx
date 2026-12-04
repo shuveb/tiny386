@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, Download, FolderOpen, HardDrive, Plus, Trash2, Upload as UploadIcon } from "lucide-react";
-import { ApiError, api, uploadImage, urls, type DiskImage, type Job, type Upload } from "@/lib/api";
+import {
+  CircleAlert, CircleCheck, CornerLeftUp, Download, Folder, FolderInput, FolderOpen, FolderPlus, HardDrive, Pencil,
+  Plus, Save, Trash2, Upload as UploadIcon, X,
+} from "lucide-react";
+import { api, urls, type DiskImage, type FolderId, type Job } from "@/lib/api";
 import { useBoard } from "@/lib/board";
 import { useConfirm } from "@/lib/confirm";
 import {
@@ -8,12 +11,18 @@ import {
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { formatSize, percent } from "@/lib/format";
-import { FS_LABEL, isFloppySize, kindLabel, whereLabel } from "@/lib/labels";
-import { asImageName, imageNameError, proposeImageName } from "@/lib/names";
-import { browseHref } from "@/lib/route";
+import { FS_LABEL, FS_UNKNOWN, MB } from "@/lib/labels";
+import { asImageName, folderNameError, imageNameError } from "@/lib/names";
+import { browseHref, imagesHref } from "@/lib/route";
 import { toast, toastError } from "@/lib/toast";
+import { cn } from "@/lib/utils";
+import { BatchError, Check, MoveDialog, forEach } from "@/components/MoveDialog";
+import { NameDialog } from "@/components/NameDialog";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import {
+  Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -23,18 +32,14 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { RadioGroup } from "@/components/ui/radio-group";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { UploadImagesDialog, folderLabel } from "@/pages/ImageUpload";
 
-const MB = 1024 * 1024;
-/** What the board takes as a hard disk image: 4 cylinders at least (and state.sd.max_image
- *  at most), whole sectors. */
-const HD_MIN = 4 * 1008 * 512;
 const DISMISSED_JOB = "tiny386-dismissed-job";
 /** New hard disks get FAT16 up to this size, FAT32 above (the board's rule). */
 const FAT16_MAX_MB = 2048;
 /** Up to this size the partition has the type every DOS knows; above it, one for LBA. */
 const CHS_MAX_MB = 504;
 const NEEDS_EXFAT = "Images of 4 GB and more need an SD card formatted exFAT";
-const FS_UNKNOWN = "The board could not read the SD card's file system";
 const sizeLabel = (mb: number) => (mb < 1024 ? `${mb} MB` : `${mb / 1024} GB`);
 /** Where the emulated drive ends (sd.max_image on exFAT: 28-bit sector numbers), and
  *  the largest file on FAT32. */
@@ -153,227 +158,10 @@ function JobProgress({ job }: { job: Job }) {
   );
 }
 
-// ---- Upload an image ---------------------------------------------------------
-
-function UploadImageDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { state, refresh } = useBoard();
-  const confirm = useConfirm();
-  const [file, setFile] = useState<File | null>(null);
-  const [name, setName] = useState("");
-  const [dest, setDest] = useState<"floppy" | "hdd">("floppy");
-  const [progress, setProgress] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const current = useRef<Upload | null>(null);
-
-  useEffect(() => {
-    if (open) {
-      setFile(null);
-      setName("");
-      setProgress(null);
-      setError(null);
-    }
-  }, [open]);
-
-  const uploading = progress !== null;
-  const finalName = asImageName(name);
-  const nameErr = file ? imageNameError(finalName) : null;
-  const id = `${dest}/${finalName}`;
-  const existing = state?.images.find((im) => im.id === id);
-  // The board wants room for the new image (and 1 MB) while the one it replaces is still there.
-  const tooBig = !!file && !!state && file.size + MB > state.sd.free;
-  // Known before sending: the board reads a whole upload before it answers.
-  const badHd =
-    !file || dest !== "hdd"
-      ? null
-      : state && !state.sd.fs
-        ? `${FS_UNKNOWN}.`
-        : state && file.size > state.sd.max_image
-          ? state.sd.fs !== "exfat"
-            ? `Too big for this card: ${FS_LABEL[state.sd.fs!]} holds files up to 4 GB. Format the card exFAT for bigger images.`
-            : "Too big for the emulated drive (128 GB at most)."
-          : file.size < HD_MIN
-            ? `Too small for a hard disk image (${formatSize(HD_MIN)} at least).`
-            : file.size % 512
-              ? "Not a hard disk image: its size is not a whole number of 512-byte sectors."
-              : null;
-  const oddFloppy = !!file && dest === "floppy" && !isFloppySize(file.size);
-
-  const choose = (f: File | null) => {
-    setFile(f);
-    setError(null);
-    if (f) {
-      setName(proposeImageName(f.name));
-      setDest(isFloppySize(f.size) || f.size < HD_MIN ? "floppy" : "hdd");
-    }
-  };
-
-  const send = async (overwrite: boolean): Promise<void> => {
-    if (!file) return;
-    setError(null);
-    setProgress(0);
-    const up = uploadImage(id, file, overwrite, setProgress);
-    current.current = up;
-    try {
-      await up.promise;
-      toast("success", `${finalName} uploaded (${formatSize(file.size)})`);
-      void refresh();
-      onClose();
-    } catch (e) {
-      setProgress(null);
-      void refresh();
-      const err = e as ApiError;
-      if (err.cancelled) return;
-      // Only "the name exists" is answered by replacing; an image in a drive or busy,
-      // or a part that continues no upload, is a 409 too and has no code.
-      if (err.status === 409 && err.code === "exists" && !overwrite) {
-        const ok = await confirm({
-          title: `Replace ${finalName}?`,
-          description: `The board says: ${err.message}.\nUpload again and replace the image?`,
-          confirmText: "Replace",
-          destructive: true,
-        });
-        if (ok) return send(true);
-        return;
-      }
-      setError(err.message);
-    }
-  };
-
-  const start = async () => {
-    if (existing) {
-      // Known to exist: ask before sending, not after the whole file went over the wire.
-      const ok = await confirm({
-        title: `Replace ${finalName}?`,
-        description: `${whereLabel(existing)} image ${finalName} (${formatSize(existing.size)}) already exists. Its content is replaced by the uploaded file.`,
-        confirmText: "Replace",
-        destructive: true,
-      });
-      if (!ok) return;
-      return send(true);
-    }
-    return send(false);
-  };
-
-  const close = () => {
-    current.current?.cancel();
-    onClose();
-  };
-
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && close()}>
-      <DialogContent onInteractOutside={(e) => uploading && e.preventDefault()}>
-        <DialogHeader>
-          <DialogTitle>Upload a disk image</DialogTitle>
-          <DialogDescription>A raw floppy or hard disk image file is stored on the SD card.</DialogDescription>
-        </DialogHeader>
-
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="up-file">Image file</Label>
-          <Input
-            id="up-file"
-            type="file"
-            disabled={uploading}
-            className="h-auto py-1.5 file:mr-3 file:rounded-sm file:border-0 file:bg-secondary file:px-2 file:py-1 file:text-sm"
-            onChange={(e) => choose(e.target.files?.[0] ?? null)}
-          />
-          {file && <p className="text-xs text-muted-foreground">{formatSize(file.size)} ({file.size.toLocaleString("en-US")} bytes)</p>}
-        </div>
-
-        {file && (
-          <>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="up-name">Name on the card</Label>
-              <Input
-                id="up-name"
-                value={name}
-                disabled={uploading}
-                maxLength={12}
-                spellCheck={false}
-                autoComplete="off"
-                aria-invalid={!!nameErr}
-                className="font-mono"
-                onChange={(e) => setName(e.target.value.toUpperCase())}
-              />
-              <FieldError>{nameErr}</FieldError>
-              {!nameErr && finalName !== name && (
-                <p className="text-xs text-muted-foreground">
-                  Stored as <span className="font-mono">{finalName}</span>
-                </p>
-              )}
-              {!nameErr && existing && (
-                <p className="text-xs text-warning-foreground">
-                  <span className="rounded-sm bg-warning px-1">{finalName} exists</span> — you will be asked before it
-                  is replaced.
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>Store as</Label>
-              <RadioGroup
-                name="up-dest"
-                aria-label="Store as"
-                value={dest}
-                onValueChange={setDest}
-                disabled={uploading}
-                options={[
-                  { value: "floppy", label: "Floppy image", hint: "For drives A: and B:, a standard floppy size up to 3.84 MB" },
-                  {
-                    value: "hdd",
-                    label: "Hard disk image",
-                    hint: (
-                      <span data-testid="hd-limit">
-                        {state?.sd.fs
-                          ? `For drives C: and D:, up to ${formatSize(state.sd.max_image)} on this card`
-                          : "For drives C: and D:"}
-                      </span>
-                    ),
-                  },
-                ]}
-              />
-              {oddFloppy && (
-                <p className="text-xs text-muted-foreground">
-                  {formatSize(file.size)} is not a usual floppy size; the board may refuse it.
-                </p>
-              )}
-              {badHd && <p className="text-xs text-destructive" data-testid="bad-hd-size">{badHd}</p>}
-              {tooBig && <p className="text-xs text-destructive">The card has only {formatSize(state!.sd.free)} free.</p>}
-            </div>
-          </>
-        )}
-
-        {uploading && (
-          <div className="flex flex-col gap-1.5" data-testid="upload-progress">
-            <div className="flex justify-between text-xs text-muted-foreground">
-              <span>Uploading {finalName}…</span>
-              <span className="tabular-nums">{Math.round(progress * 100)}%</span>
-            </div>
-            <Progress value={progress * 100} />
-          </div>
-        )}
-        {error && (
-          <Alert variant="destructive">
-            <CircleAlert />
-            <div>{error}</div>
-          </Alert>
-        )}
-
-        <DialogFooter>
-          <Button variant="outline" onClick={close}>
-            Cancel
-          </Button>
-          <Button onClick={start} disabled={!file || !!nameErr || !!badHd || uploading}>
-            <UploadIcon /> Upload
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 // ---- Create a hard disk ------------------------------------------------------
 
-function CreateDiskDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** folder: the folder of hard disk images the new one goes into ("hdd", "hdd/DOS"). */
+function CreateDiskDialog({ open, folder, onClose }: { open: boolean; folder: FolderId; onClose: () => void }) {
   const { state, refresh } = useBoard();
   const [name, setName] = useState("");
   const [sizeMb, setSizeMb] = useState(128);
@@ -395,7 +183,7 @@ function CreateDiskDialog({ open, onClose }: { open: boolean; onClose: () => voi
   if (!state) return null;
   const finalName = asImageName(name);
   const nameErr = name ? imageNameError(finalName) : null;
-  const exists = state.images.some((im) => im.id === `hdd/${finalName}`);
+  const exists = state.images.some((im) => im.id === `${folder}/${finalName}`);
   // The board wants room for the image and 1 MB.
   const noRoom = sizeMb * MB + MB > state.sd.free;
   const fsUnknown = !state.sd.fs;
@@ -412,7 +200,7 @@ function CreateDiskDialog({ open, onClose }: { open: boolean; onClose: () => voi
     setSending(true);
     setError(null);
     try {
-      await api.createImage(finalName, sizeMb, kind);
+      await api.createImage(folder, finalName, sizeMb, kind);
       await refresh();
       setStarted(finalName);
     } catch (err) {
@@ -431,7 +219,7 @@ function CreateDiskDialog({ open, onClose }: { open: boolean; onClose: () => voi
           <DialogDescription>
             {started
               ? "The board writes the image to the SD card. You can close this; progress stays on the Images page."
-              : `A new image with one formatted ${partition} partition, stored on the SD card.`}
+              : `A new image with one formatted ${partition} partition, stored on the SD card in ${folderLabel(folder)}.`}
           </DialogDescription>
         </DialogHeader>
 
@@ -528,108 +316,6 @@ function CreateDiskDialog({ open, onClose }: { open: boolean; onClose: () => voi
   );
 }
 
-// ---- Page --------------------------------------------------------------------
-
-function ImageRow({ im }: { im: DiskImage }) {
-  const { refresh } = useBoard();
-  const confirm = useConfirm();
-  const [deleting, setDeleting] = useState(false);
-
-  const del = async () => {
-    const ok = await confirm({
-      title: `Delete ${im.name}?`,
-      description: `The ${kindLabel(im).toLowerCase()} image (${formatSize(im.size)}) is deleted from the SD card with everything in it. This cannot be undone.`,
-      confirmText: "Delete",
-      destructive: true,
-    });
-    if (!ok) return;
-    setDeleting(true);
-    try {
-      await api.deleteImage(im.id);
-      toast("success", `${im.name} deleted`);
-    } catch (e) {
-      toastError(e);
-    } finally {
-      await refresh();
-      setDeleting(false);
-    }
-  };
-
-  const noDelete = im.builtin
-    ? "Built-in images cannot be deleted"
-    : im.in_use
-      ? `Attached to ${im.in_use.toUpperCase()}: — detach it first`
-      : im.busy
-        ? "Busy"
-        : null;
-
-  const noDownload = im.in_use
-    ? `Attached to ${im.in_use.toUpperCase()}: — detach it to download it`
-    : im.busy
-      ? "Busy"
-      : null;
-
-  const badges = (
-    <>
-      {im.in_use && <Badge>in {im.in_use.toUpperCase()}:</Badge>}
-      {im.busy && <Badge variant="warning">busy</Badge>}
-    </>
-  );
-
-  return (
-    <TableRow data-testid={`image-${im.id}`}>
-      <TableCell>
-        <a href={browseHref(im.id)} className="font-mono font-medium hover:underline">
-          {im.name}
-        </a>
-        <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground sm:hidden">
-          <span>{im.builtin ? `${kindLabel(im)} · ${whereLabel(im)}` : whereLabel(im)}</span>
-          {badges}
-        </div>
-      </TableCell>
-      <TableCell className="hidden sm:table-cell">{kindLabel(im)}</TableCell>
-      <TableCell className="whitespace-nowrap text-right tabular-nums">{formatSize(im.size)}</TableCell>
-      <TableCell className="hidden whitespace-nowrap sm:table-cell">{whereLabel(im)}</TableCell>
-      <TableCell className="hidden sm:table-cell">
-        <div className="flex flex-wrap gap-1">{badges}</div>
-      </TableCell>
-      <TableCell>
-        <div className="flex justify-end gap-0.5">
-          <Button variant="ghost" size="icon" asChild title="Browse files">
-            <a href={browseHref(im.id)} aria-label={`Browse ${im.name}`}>
-              <FolderOpen />
-            </a>
-          </Button>
-          {noDownload ? (
-            <Button variant="ghost" size="icon" disabled title={noDownload} aria-label={`Download ${im.name}`}>
-              <Download />
-            </Button>
-          ) : (
-            <Button variant="ghost" size="icon" asChild title="Download">
-              <a href={urls.image(im.id)} download={im.name} aria-label={`Download ${im.name}`}>
-                <Download />
-              </a>
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="icon"
-            title={noDelete ?? "Delete"}
-            aria-label={`Delete ${im.name}`}
-            disabled={!!noDelete || deleting}
-            onClick={del}
-            className="hover:text-destructive"
-          >
-            <Trash2 />
-          </Button>
-        </div>
-      </TableCell>
-    </TableRow>
-  );
-}
-
-const ORDER = { builtin: 0, floppy: 1, hdd: 2 } as const;
-
 /** The card is there but has no file system the board reads: say so, offer to format it. */
 function UnreadableCard({ error }: { error: string | null }) {
   const { state, refresh } = useBoard();
@@ -707,12 +393,40 @@ function UnreadableCard({ error }: { error: string | null }) {
   );
 }
 
-export default function ImagesPage() {
-  const { state } = useBoard();
-  const [uploadOpen, setUploadOpen] = useState(false);
+// ---- Page --------------------------------------------------------------------
+
+const TOPS = [
+  { id: "floppy", label: "Floppy", icon: Save },
+  { id: "hdd", label: "Hard disk", icon: HardDrive },
+  { id: "builtin", label: "Built-in", icon: CircleCheck },
+] as const;
+
+const parentOf = (id: string) => id.slice(0, id.lastIndexOf("/"));
+const lastOf = (id: string) => id.slice(id.lastIndexOf("/") + 1);
+const plural = (n: number, one: string, many = one + "s") => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+/** What is asked for with a name: a new folder, or another name for a folder or an image. */
+type Naming = { what: "new" } | { what: "folder"; id: FolderId } | { what: "image"; im: DiskImage };
+
+export default function ImagesPage({ folder: asked }: { folder: string | null }) {
+  const { state, refresh } = useBoard();
+  const confirm = useConfirm();
+  const [queue, setQueue] = useState<File[] | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [naming, setNaming] = useState<Naming | null>(null);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [working, setWorking] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   // The board shows a failed job until the next one starts; here it can be put away.
   const [dismissed, setDismissed] = useState(() => sessionStorage.getItem(DISMISSED_JOB));
+  const latest = useRef(state);
+  latest.current = state;
+
+  const folder = asked ?? (state && !state.sd.present ? "builtin" : "floppy");
+  useEffect(() => setPicked(new Set()), [folder]);
+
   if (!state) return null;
 
   const { sd, job } = state;
@@ -726,9 +440,162 @@ export default function ImagesPage() {
   // uploading answer 500, so they are not offered.
   const fsUnknown = sd.state === "ok" && !sd.fs;
   const canAdd = sd.present && !fsUnknown;
-  const images = [...state.images].sort(
-    (a, b) => ORDER[a.dir] - ORDER[b.dir] || a.name.localeCompare(b.name),
-  );
+
+  const [top, ...sub] = folder.split("/");
+  const builtin = top === "builtin";
+  const known = TOPS.some((t) => t.id === folder) || state.folders.includes(folder);
+  const onCard = !builtin && sd.present;
+  const folders = known ? state.folders.filter((f) => parentOf(f) === folder).sort((a, b) => a.localeCompare(b)) : [];
+  const images = known
+    ? state.images.filter((im) => im.folder === folder).sort((a, b) => a.name.localeCompare(b.name))
+    : [];
+  const inside = (f: FolderId) => state.images.filter((im) => im.id.startsWith(f + "/"));
+  const taken = (name: string) =>
+    folders.some((f) => lastOf(f) === name) || images.some((im) => im.name.toUpperCase() === name);
+
+  /** Why a row cannot be picked, moved, renamed or deleted; null when it can. */
+  const lockedImage = (im: DiskImage) =>
+    im.builtin
+      ? "Built-in images cannot be changed"
+      : im.in_use
+        ? `Attached to ${im.in_use.toUpperCase()}: — detach it first`
+        : im.busy
+          ? "Busy"
+          : null;
+  const lockedFolder = (f: FolderId) => {
+    const held = inside(f).find((im) => im.in_use || im.busy);
+    return held ? (held.in_use ? `${held.name} in it is attached to ${held.in_use.toUpperCase()}:` : `${held.name} in it is busy`) : null;
+  };
+  const pickable = [...folders.filter((f) => !lockedFolder(f)), ...images.filter((im) => !lockedImage(im)).map((im) => im.id)];
+  const chosen = pickable.filter((id) => picked.has(id));
+  const chosenFolders = chosen.filter((id) => state.folders.includes(id));
+  const toggle = (id: string, on: boolean) =>
+    setPicked((old) => {
+      const next = new Set(old);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+
+  /** Run a change, then show the board as it is now. */
+  const change = async (job: () => Promise<void>) => {
+    setWorking(true);
+    try {
+      await job();
+    } catch (e) {
+      toastError(e);
+    } finally {
+      await refresh();
+      setWorking(false);
+    }
+  };
+
+  const deleteImage = async (im: DiskImage) => {
+    const ok = await confirm({
+      title: `Delete ${im.name}?`,
+      description: `The ${im.kind === "hd" ? "hard disk" : "floppy"} image (${formatSize(im.size)}) is deleted from the SD card with everything in it. This cannot be undone.`,
+      confirmText: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    await change(async () => {
+      await api.deleteImage(im.id);
+      toast("success", `${im.name} deleted`);
+    });
+  };
+
+  /** "the 3 images and 1 folder in it", or null for an empty folder */
+  const contentOf = (ids: FolderId[]) => {
+    const n = ids.reduce((sum, f) => sum + inside(f).length, 0);
+    const d = ids.reduce((sum, f) => sum + state.folders.filter((x) => x.startsWith(f + "/")).length, 0);
+    return [n ? plural(n, "image") : "", d ? plural(d, "folder") : ""].filter(Boolean).join(" and ") || null;
+  };
+
+  const deleteFolder = async (f: FolderId) => {
+    const content = contentOf([f]);
+    const ok = await confirm({
+      title: `Delete the folder ${lastOf(f)}?`,
+      description: content
+        ? `The folder is deleted from the SD card with the ${content} in it. This cannot be undone.`
+        : "The empty folder is deleted from the SD card.",
+      confirmText: content ? "Delete everything" : "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    await change(async () => {
+      // With what is in it only when that was said: if more is in it than the page knew,
+      // the board refuses (409) and nothing unseen is deleted.
+      await api.deleteFolder(f, content !== null);
+      toast("success", `Folder ${lastOf(f)} deleted`);
+    });
+  };
+
+  const deleteChosen = async () => {
+    const nImages = chosen.length - chosenFolders.length;
+    const what = [nImages ? plural(nImages, "image") : "", chosenFolders.length ? plural(chosenFolders.length, "folder") : ""]
+      .filter(Boolean)
+      .join(" and ");
+    const content = contentOf(chosenFolders);
+    const ok = await confirm({
+      title: `Delete ${what}?`,
+      description:
+        `${chosen.map(lastOf).join(", ")}: deleted from the SD card` +
+        (content ? `, with the ${content} in the ${chosenFolders.length === 1 ? "folder" : "folders"}` : "") +
+        ". This cannot be undone.",
+      confirmText: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    await change(async () => {
+      try {
+        const done = await forEach(chosen, lastOf, (id) =>
+          chosenFolders.includes(id) ? api.deleteFolder(id, contentOf([id]) !== null) : api.deleteImage(id),
+        );
+        toast("success", `${plural(done, "item")} deleted`);
+        setPicked(new Set());
+      } catch (e) {
+        if (e instanceof BatchError && e.done) toast("success", `${plural(e.done, "item")} deleted`);
+        throw e;
+      }
+    });
+  };
+
+  const moveChosen = async (place: string[]) => {
+    const to = [top, ...place].join("/");
+    setWorking(true);
+    try {
+      const done = await forEach(chosen, lastOf, (id) => api.move(id, `${to}/${lastOf(id)}`));
+      toast("success", `${plural(done, "item")} moved to ${folderLabel(to)}`);
+      setPicked(new Set());
+    } catch (e) {
+      // what could be moved is moved: the dialog stays, with the rest
+      if (e instanceof BatchError && e.done) toast("success", `${plural(e.done, "item")} moved to ${folderLabel(to)}`);
+      throw e;
+    } finally {
+      setWorking(false);
+      await refresh();
+    }
+  };
+
+  const addFiles = (files: File[]) => {
+    if (files.length) setQueue(files);
+  };
+  const dropOk = (e: React.DragEvent) => canAdd && e.dataTransfer.types.includes("Files");
+  const onDrop = (e: React.DragEvent) => {
+    setDragging(false);
+    if (!dropOk(e)) return;
+    e.preventDefault();
+    addFiles(Array.from(e.dataTransfer.files));
+  };
+
+  const deep = sub.length >= state.folder_depth;
+  const noFolder = !onCard || !known
+    ? "Folders are made on the SD card, under Floppy or Hard disk"
+    : deep
+      ? `Folders go ${state.folder_depth} deep at most`
+      : null;
+  const colSpan = onCard ? 5 : 4;
+  const allPicked = pickable.length > 0 && chosen.length === pickable.length;
 
   return (
     <>
@@ -792,12 +659,26 @@ export default function ImagesPage() {
           )}
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button variant="outline" disabled={!!noFolder} title={noFolder ?? undefined} onClick={() => setNaming({ what: "new" })}>
+            <FolderPlus /> New folder
+          </Button>
           <Button variant="outline" disabled={!canAdd} onClick={() => setCreateOpen(true)}>
             <Plus /> Create hard disk
           </Button>
-          <Button disabled={!canAdd} onClick={() => setUploadOpen(true)}>
-            <UploadIcon /> Upload image
+          <Button disabled={!canAdd} onClick={() => fileInput.current?.click()}>
+            <UploadIcon /> Upload images
           </Button>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
+            data-testid="image-input"
+            onChange={(e) => {
+              addFiles(Array.from(e.target.files ?? []));
+              e.target.value = "";
+            }}
+          />
         </div>
       </div>
 
@@ -816,37 +697,362 @@ export default function ImagesPage() {
         </Card>
       )}
 
-      <Card className="min-w-0 overflow-hidden">
-        <Table>
-          <TableHeader>
-            <TableRow className="hover:bg-transparent">
-              <TableHead>Name</TableHead>
-              <TableHead className="hidden sm:table-cell">Kind</TableHead>
-              <TableHead className="text-right">Size</TableHead>
-              <TableHead className="hidden sm:table-cell">Where</TableHead>
-              <TableHead className="hidden sm:table-cell">Status</TableHead>
-              <TableHead className="text-right">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {images.map((im) => (
-              <ImageRow key={im.id} im={im} />
-            ))}
-            {images.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
-                  No images.
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </Card>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="flex gap-1" role="tablist" aria-label="Kind of image">
+          {TOPS.map((t) => {
+            const n = state.images.filter((im) => im.dir === t.id).length;
+            return (
+              <a
+                key={t.id}
+                role="tab"
+                aria-selected={top === t.id}
+                href={imagesHref(t.id)}
+                data-testid={`top-${t.id}`}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-sm font-medium",
+                  top === t.id ? "border-primary bg-primary text-primary-foreground" : "border-input bg-card hover:bg-accent",
+                )}
+              >
+                <t.icon className="size-4" /> {t.label}
+                <span className="tabular-nums opacity-70">{n}</span>
+              </a>
+            );
+          })}
+        </div>
+        {sub.length > 0 && (
+          <Breadcrumb className="min-w-0 flex-1 basis-48">
+            <BreadcrumbList>
+              {[folderLabel(top), ...sub].map((label, i, all) => (
+                <BreadcrumbItem key={i}>
+                  {i > 0 && <BreadcrumbSeparator />}
+                  {i === all.length - 1 ? (
+                    <BreadcrumbPage>{label}</BreadcrumbPage>
+                  ) : (
+                    <BreadcrumbLink href={imagesHref([top, ...sub.slice(0, i)].join("/"))}>{label}</BreadcrumbLink>
+                  )}
+                </BreadcrumbItem>
+              ))}
+            </BreadcrumbList>
+          </Breadcrumb>
+        )}
+      </div>
 
-      <UploadImageDialog open={uploadOpen} onClose={() => setUploadOpen(false)} />
-      <CreateDiskDialog open={createOpen} onClose={() => setCreateOpen(false)} />
+      {chosen.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary bg-card px-3 py-1.5 text-sm" data-testid="selection">
+          <span className="font-medium">{chosen.length} selected</span>
+          <span className="flex-1" />
+          <Button variant="outline" size="sm" disabled={working} onClick={() => setMoveOpen(true)}>
+            <FolderInput /> Move to…
+          </Button>
+          <Button variant="outline" size="sm" disabled={working} className="hover:text-destructive" onClick={() => void deleteChosen()}>
+            <Trash2 /> Delete
+          </Button>
+          <Button variant="ghost" size="icon" aria-label="Clear the selection" title="Clear the selection" onClick={() => setPicked(new Set())}>
+            <X />
+          </Button>
+        </div>
+      )}
+
+      {state.truncated && (
+        <Alert variant="destructive" data-testid="truncated">
+          <CircleAlert />
+          <div>
+            Not everything on the SD card is listed: it holds more than 160 images or 64 folders, or a folder could not be
+            read. A folder shown as empty may hold images.
+          </div>
+        </Alert>
+      )}
+
+      {!known ? (
+        <Alert variant="destructive" data-testid="no-folder">
+          <CircleAlert />
+          <div className="min-w-0 flex-1">
+            There is no folder <span className="font-mono">{folder}</span>
+            {sd.present || builtin ? "." : " (no SD card can be read)."}
+          </div>
+          <Button variant="outline" size="sm" asChild>
+            <a href={imagesHref(TOPS.some((t) => t.id === top) ? top : "floppy")}>Go to the top folder</a>
+          </Button>
+        </Alert>
+      ) : (
+        <Card
+          data-testid="image-dropzone"
+          className={cn("min-w-0 overflow-hidden", dragging && "outline-2 outline-dashed outline-primary")}
+          onDragEnter={(e) => dropOk(e) && setDragging(true)}
+          onDragOver={(e) => {
+            if (dropOk(e)) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setDragging(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+          }}
+          onDrop={onDrop}
+        >
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                {onCard && (
+                  <TableHead className="w-8 pr-0">
+                    <Check
+                      aria-label="Select all"
+                      checked={allPicked}
+                      disabled={pickable.length === 0}
+                      onChange={(e) => setPicked(new Set(e.target.checked ? pickable : []))}
+                    />
+                  </TableHead>
+                )}
+                <TableHead>Name</TableHead>
+                <TableHead className="text-right">Size</TableHead>
+                <TableHead className="hidden sm:table-cell">Status</TableHead>
+                <TableHead className="text-right">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {sub.length > 0 && (
+                <TableRow>
+                  <TableCell colSpan={colSpan}>
+                    <a href={imagesHref(parentOf(folder))} className="flex items-center gap-2 font-mono text-muted-foreground hover:text-foreground">
+                      <CornerLeftUp className="size-4" /> ..
+                    </a>
+                  </TableCell>
+                </TableRow>
+              )}
+              {folders.map((f) => {
+                const name = lastOf(f);
+                const locked = lockedFolder(f);
+                const n = inside(f).length;
+                return (
+                  <TableRow key={f} data-testid={`folder-${f}`}>
+                    <TableCell className="w-8 pr-0">
+                      <Check
+                        aria-label={`Select ${name}`}
+                        checked={picked.has(f) && !locked}
+                        disabled={!!locked}
+                        title={locked ?? undefined}
+                        onChange={(e) => toggle(f, e.target.checked)}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <a href={imagesHref(f)} className="flex items-center gap-2 font-mono font-medium hover:underline">
+                        <Folder className="size-4 shrink-0 text-primary" /> {name}
+                      </a>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-right tabular-nums text-muted-foreground">
+                      {n ? plural(n, "image") : "empty"}
+                    </TableCell>
+                    <TableCell className="hidden sm:table-cell" />
+                    <TableCell>
+                      <div className="flex justify-end gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={locked ?? "Rename"}
+                          aria-label={`Rename ${name}`}
+                          disabled={!!locked || working}
+                          onClick={() => setNaming({ what: "folder", id: f })}
+                        >
+                          <Pencil />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={locked ?? "Delete"}
+                          aria-label={`Delete ${name}`}
+                          disabled={!!locked || working}
+                          className="hover:text-destructive"
+                          onClick={() => void deleteFolder(f)}
+                        >
+                          <Trash2 />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {images.map((im) => {
+                const locked = lockedImage(im);
+                const noDownload = im.in_use
+                  ? `Attached to ${im.in_use.toUpperCase()}: — detach it to download it`
+                  : im.busy
+                    ? "Busy"
+                    : null;
+                const badges = (
+                  <>
+                    {im.in_use && <Badge>in {im.in_use.toUpperCase()}:</Badge>}
+                    {im.busy && <Badge variant="warning">busy</Badge>}
+                  </>
+                );
+                return (
+                  <TableRow key={im.id} data-testid={`image-${im.id}`}>
+                    {onCard && (
+                      <TableCell className="w-8 pr-0">
+                        <Check
+                          aria-label={`Select ${im.name}`}
+                          checked={picked.has(im.id) && !locked}
+                          disabled={!!locked}
+                          title={locked ?? undefined}
+                          onChange={(e) => toggle(im.id, e.target.checked)}
+                        />
+                      </TableCell>
+                    )}
+                    <TableCell>
+                      <a href={browseHref(im.id)} className="flex items-center gap-2 font-mono font-medium hover:underline">
+                        {im.kind === "hd" ? (
+                          <HardDrive className="size-4 shrink-0 text-muted-foreground" />
+                        ) : (
+                          <Save className="size-4 shrink-0 text-muted-foreground" />
+                        )}
+                        {im.name}
+                      </a>
+                      <div className="flex flex-wrap items-center gap-1 pl-6 text-xs text-muted-foreground sm:hidden">
+                        {builtin && <span>{im.kind === "hd" ? "Hard disk" : "Floppy"}</span>}
+                        {badges}
+                      </div>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-right tabular-nums">{formatSize(im.size)}</TableCell>
+                    <TableCell className="hidden sm:table-cell">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {builtin && <span className="text-muted-foreground">{im.kind === "hd" ? "Hard disk" : "Floppy"}</span>}
+                        {badges}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex justify-end gap-0.5">
+                        <Button variant="ghost" size="icon" asChild title="Browse files">
+                          <a href={browseHref(im.id)} aria-label={`Browse ${im.name}`}>
+                            <FolderOpen />
+                          </a>
+                        </Button>
+                        {noDownload ? (
+                          <Button variant="ghost" size="icon" disabled title={noDownload} aria-label={`Download ${im.name}`}>
+                            <Download />
+                          </Button>
+                        ) : (
+                          <Button variant="ghost" size="icon" asChild title="Download">
+                            <a href={urls.image(im.id)} download={im.name} aria-label={`Download ${im.name}`}>
+                              <Download />
+                            </a>
+                          </Button>
+                        )}
+                        {!builtin && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title={locked ?? "Rename"}
+                            aria-label={`Rename ${im.name}`}
+                            disabled={!!locked || working}
+                            onClick={() => setNaming({ what: "image", im })}
+                          >
+                            <Pencil />
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title={locked ?? "Delete"}
+                          aria-label={`Delete ${im.name}`}
+                          disabled={!!locked || working}
+                          onClick={() => void deleteImage(im)}
+                          className="hover:text-destructive"
+                        >
+                          <Trash2 />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {images.length === 0 && folders.length === 0 && (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={colSpan} className="py-8 text-center text-muted-foreground" data-testid="no-images">
+                    {builtin || sd.present ? (sub.length ? "This folder is empty." : "No images.") : "No SD card: nothing here."}
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+          {canAdd && (
+            <div className="border-t px-3 py-2 text-center text-xs text-muted-foreground">
+              {dragging
+                ? "Drop to upload"
+                : builtin
+                  ? "Drop image files here to upload them to the SD card"
+                  : "Drop image files here to upload them into this folder"}
+            </div>
+          )}
+        </Card>
+      )}
+
+      <UploadImagesDialog files={queue} folder={known ? folder : "floppy"} onClose={() => setQueue(null)} />
+      <CreateDiskDialog open={createOpen} folder={known && top === "hdd" ? folder : "hdd"} onClose={() => setCreateOpen(false)} />
+      <NameDialog
+        open={naming?.what === "new"}
+        title="New folder"
+        description={
+          <>
+            In <span className="font-mono">{folderLabel(folder)}</span>. Up to 8 characters: letters, digits and a few signs, no dot.
+          </>
+        }
+        submitLabel="Make folder"
+        icon={<FolderPlus />}
+        validate={(name) => folderNameError(name) ?? (taken(name) ? `${name} already exists` : null)}
+        onSubmit={async (name) => {
+          try {
+            await api.makeFolder(`${folder}/${name}`);
+            toast("success", `Folder ${name} made`);
+          } finally {
+            await refresh();
+          }
+        }}
+        onClose={() => setNaming(null)}
+      />
+      <NameDialog
+        open={naming?.what === "folder" || naming?.what === "image"}
+        title={`Rename ${naming?.what === "folder" ? `the folder ${lastOf(naming.id)}` : naming?.what === "image" ? naming.im.name : ""}`}
+        description={
+          naming?.what === "folder"
+            ? "Up to 8 characters, no dot. The images in it stay in it."
+            : "An 8.3 name ending in .IMG. The content of the image does not change."
+        }
+        initial={naming?.what === "folder" ? lastOf(naming.id) : naming?.what === "image" ? naming.im.name.toUpperCase() : ""}
+        submitLabel="Rename"
+        icon={<Pencil />}
+        finish={naming?.what === "image" ? asImageName : undefined}
+        validate={(name) =>
+          (naming?.what === "image" ? imageNameError(name) : folderNameError(name)) ??
+          (taken(name) ? `${name} already exists` : null)
+        }
+        onSubmit={async (name) => {
+          if (naming?.what !== "folder" && naming?.what !== "image") return;
+          const from = naming.what === "folder" ? naming.id : naming.im.id;
+          try {
+            // (beside where it is, which is not the folder shown if the page went Back meanwhile)
+            await api.move(from, `${from.slice(0, from.lastIndexOf("/"))}/${name}`);
+            toast("success", `${lastOf(from)} is now ${name}`);
+          } finally {
+            await refresh();
+          }
+        }}
+        onClose={() => setNaming(null)}
+      />
+      <MoveDialog
+        open={moveOpen}
+        what={chosen.length === 1 ? lastOf(chosen[0]) : plural(chosen.length, "item")}
+        rootLabel={folderLabel(top)}
+        start={sub}
+        list={async (place) => {
+          const at = [top, ...place].join("/");
+          return (latest.current?.folders ?? []).filter((f) => parentOf(f) === at).map(lastOf);
+        }}
+        blocked={(place) => chosenFolders.includes([top, ...place].join("/"))}
+        onMove={moveChosen}
+        onClose={() => setMoveOpen(false)}
+      />
     </>
   );
 }

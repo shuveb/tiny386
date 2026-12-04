@@ -11,9 +11,15 @@ export interface Drive {
   /** set in tiny386.ini (a CD-ROM, the raw SD card): cannot be changed here */
   fixed: boolean;
 }
+/** A folder of images: "floppy", "hdd" and "builtin" (always there), or one made on the
+ *  card below floppy or hdd, "hdd/DOS/GAMES". */
+export type FolderId = string;
 export interface DiskImage {
+  /** its folder and its name: "hdd/DOS/GAMES.IMG" */
   id: string;
   name: string;
+  /** the folder it is in: "hdd/DOS" */
+  folder: FolderId;
   dir: ImageDir;
   kind: ImageKind;
   size: number;
@@ -32,6 +38,12 @@ export interface Job {
 export interface BoardState {
   drives: Record<DriveLetter, Drive>;
   images: DiskImage[];
+  /** the folders made on the card ("hdd/DOS"), without "floppy" and "hdd" themselves */
+  folders: FolderId[];
+  /** how many folders can lie below each other under floppy or hdd */
+  folder_depth: number;
+  /** the lists are not everything on the card (over 160 images or 64 folders, or a folder that cannot be read) */
+  truncated: boolean;
   sd: {
     present: boolean;
     /** unreadable: a card with no FAT32 or exFAT file system; it can be formatted. */
@@ -75,7 +87,7 @@ export class ApiError extends Error {
   status: number;
   /** status 0: the request never got an answer (network) or was cancelled. */
   cancelled: boolean;
-  /** "exists": a 409 because an image of that name is there. The other 409s (in a
+  /** "exists": a 409 because that name is taken. The other 409s (in a
    *  drive, busy, a part that continues no upload) have none. */
   code: string | null;
   constructor(status: number, message: string, cancelled = false, code: string | null = null) {
@@ -124,13 +136,9 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
   }
 }
 
-function splitId(id: string): [string, string] {
-  const i = id.indexOf("/");
-  return [id.slice(0, i), id.slice(i + 1)];
-}
+/** An image's or a folder's id as part of a URL. */
 function idPath(id: string): string {
-  const [dir, name] = splitId(id);
-  return `${encodeURIComponent(dir)}/${encodeURIComponent(name)}`;
+  return id.split("/").map(encodeURIComponent).join("/");
 }
 
 /** Join a folder path inside an image and a name: ("/GAMES", "KEEN") -> "/GAMES/KEEN". */
@@ -154,8 +162,14 @@ export const api = {
   setTime: (local: string) => request<Ok>("POST", "/api/time", { local }),
   /** Erases the card. Only an unreadable card is formatted. */
   formatSd: (fs: "exfat" | "fat32") => request<Ok>("POST", "/api/sd/format", { confirm: "erase", fs }),
-  createImage: (name: string, size_mb: number, kind: "empty" | "freedos") =>
-    request<Ok>("POST", "/api/images", { name, size_mb, kind }),
+  createImage: (folder: FolderId, name: string, size_mb: number, kind: "empty" | "freedos") =>
+    request<Ok>("POST", "/api/images", { name, size_mb, kind, folder }),
+  makeFolder: (id: FolderId) => request<Ok>("POST", "/api/folders", { path: id }),
+  /** recursive: with the images and folders in it */
+  deleteFolder: (id: FolderId, recursive = false) =>
+    request<Ok>("DELETE", `/api/folders/${idPath(id)}${recursive ? "?recursive=1" : ""}`),
+  /** Rename or move an image or a folder: ids before and after. */
+  move: (from: string, to: string) => request<Ok>("POST", "/api/move", { from, to }),
   deleteImage: (id: string) => request<Ok>("DELETE", urls.image(id)),
   list: (id: string, path: string) =>
     request<FsListing>("GET", `/api/fs/${idPath(id)}?path=${encodeURIComponent(path)}`),
@@ -163,6 +177,9 @@ export const api = {
     request<Ok>("DELETE", urls.file(id, path) + (recursive ? "&recursive=1" : "")),
   mkdir: (id: string, path: string) =>
     request<Ok>("POST", `/api/mkdir/${idPath(id)}?path=${encodeURIComponent(path)}`),
+  /** Rename or move a file or folder inside an image: paths before and after. */
+  renameFile: (id: string, path: string, to: string) =>
+    request<Ok>("POST", `/api/rename/${idPath(id)}?path=${encodeURIComponent(path)}&to=${encodeURIComponent(to)}`),
 };
 
 export interface Upload {
