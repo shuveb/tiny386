@@ -116,8 +116,8 @@ function WhatFits({ sizesMb }: { sizesMb: number[] }) {
           The emulated drive takes uploaded images up to {l.drive}; partition those yourself with FDISK in the PC.
         </li>
         <li>
-          CD images are plain .ISO files (2048-byte sectors), up to the same sizes. BIN/CUE images and discs with
-          audio tracks do not work.
+          CD images are plain .ISO files or raw dumps, one file a disc and up to the same sizes: the .BIN of a
+          BIN/CUE (the .cue is not needed), a CloneCD .IMG. Audio tracks do not play.
         </li>
       </ul>
     </details>
@@ -989,7 +989,7 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
                     {!(builtin || sd.present)
                       ? "No SD card: nothing here."
                       : top === "cdrom"
-                        ? `${sub.length ? "This folder is empty." : "No CD images."} Put .ISO files in CDROM on the SD card, or upload them here.`
+                        ? `${sub.length ? "This folder is empty." : "No CD images."} Put .ISO or .BIN files in CDROM on the SD card, or upload them here (a .cue is not needed).`
                         : sub.length
                           ? "This folder is empty."
                           : "No images."}
@@ -1039,7 +1039,7 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
         description={
           naming?.what === "folder"
             ? "Up to 8 characters, no dot. The images in it stay in it."
-            : `An 8.3 name ending in ${renameExt}. The content of the image does not change.`
+            : `An 8.3 name ending in ${renameExt === ".IMG" ? ".IMG" : ".ISO or .BIN"}. The content of the image does not change.`
         }
         initial={naming?.what === "folder" ? lastOf(naming.id) : naming?.what === "image" ? naming.im.name.toUpperCase() : ""}
         submitLabel="Rename"

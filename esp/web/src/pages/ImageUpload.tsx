@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { CircleCheck, Upload as UploadIcon, X } from "lucide-react";
+import { RAW_MIN, RAW_SECTOR, sortFiles, type Sorted } from "@/lib/cdimage";
 import { ApiError, uploadImage, type FolderId, type Upload } from "@/lib/api";
 import { useBoard } from "@/lib/board";
 import { useConfirm } from "@/lib/confirm";
 import { formatSize } from "@/lib/format";
 import { CD_MIN, CD_SECTOR, FS_LABEL, FS_UNKNOWN, HD_MIN, MB, driveName, isFloppySize } from "@/lib/labels";
-import { asImageName, imageExt, imageNameError, proposeImageName } from "@/lib/names";
+import { asImageName, imageNameError, proposeImageName, type ImageExt } from "@/lib/names";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -20,6 +21,12 @@ interface Item {
   name: string;
   /** stored as a floppy image, as a hard disk image or as a CD image */
   dest: Dest;
+  /** a raw CD dump (2352-byte sectors, told by its first bytes): always a CD image */
+  raw: boolean;
+  /** how its name ends as a CD image: .BIN for a raw dump, .ISO for a plain one */
+  cdExt: ".ISO" | ".BIN";
+  /** what a cue dropped with it says about the disc */
+  cueNote: string | null;
   status: "pending" | "uploading" | "done" | "error";
   progress: number;
   error: string | null;
@@ -28,15 +35,34 @@ interface Item {
 let itemKey = 1;
 const DEST_LABEL: Record<Dest, string> = { floppy: "Floppy", hdd: "Hard disk", cdrom: "CD-ROM" };
 
+const NO_SKIPPED: Omit<Sorted, "images"> = { companions: [], tracks: [], audioOnly: [] };
+const plural = (n: number, one: string) => (n === 1 ? `1 ${one}` : `${n} ${one}s`);
+
 /**
- * What a chosen file is taken for. A CD image is told by its name, not its size: a file
- * called *.iso, and, while the page shows a folder of CD images, any file not called
- * *.img. Everything else is a floppy or a hard disk image by its size.
+ * What a chosen file is taken for. A CD image is told by its content or its name, not
+ * its size: a raw dump whatever it is called (a CloneCD .img too), a file called *.iso or
+ * *.bin, and, while the page shows a folder of CD images, any file not called *.img.
+ * Everything else is a floppy or a hard disk image by its size.
  */
-function proposeDest(file: File, folder: FolderId): Dest {
-  if (/\.iso$/i.test(file.name)) return "cdrom";
+function proposeDest(file: File, raw: boolean, folder: FolderId): Dest {
+  if (raw || /\.(iso|bin)$/i.test(file.name)) return "cdrom";
   if (folder.split("/")[0] === "cdrom" && !/\.img$/i.test(file.name)) return "cdrom";
   return isFloppySize(file.size) || file.size < HD_MIN ? "floppy" : "hdd";
+}
+/** A raw dump is called .BIN, a plain image .ISO (a .bin that is neither keeps its .BIN:
+ *  its size is what is said about it). */
+const proposeCdExt = (file: File, raw: boolean): ".ISO" | ".BIN" =>
+  raw || (/\.bin$/i.test(file.name) && file.size % CD_SECTOR !== 0) ? ".BIN" : ".ISO";
+const extOf = (it: Pick<Item, "dest" | "cdExt">): ImageExt => (it.dest === "cdrom" ? it.cdExt : ".IMG");
+
+/** What a cue dropped with the image says, for the user. */
+function cueNote(audio: number, others: number): string | null {
+  const said = [];
+  if (audio)
+    said.push(`This disc has ${plural(audio, "audio track")}: its data will work, its music will not play (the drive has no CD audio).`);
+  if (others)
+    said.push(`The cue names ${others + 1} files, one per track: only this one, the data track, is the disc. The others are not uploaded.`);
+  return said.join(" ") || null;
 }
 
 /** "Floppy", "Hard disk / DOS / GAMES", "CD-ROM / GAMES" */
@@ -48,8 +74,9 @@ export function folderLabel(folder: FolderId): string {
 /**
  * Upload image files, one after the other. Each is stored as a floppy or a hard disk
  * image (proposed from its size) under an 8.3 name ending in .IMG, or as a CD image
- * (proposed from its name, see proposeDest) under one ending in .ISO. Images of the kind
- * of the folder the page shows go into that folder, the others to the top of their kind.
+ * (see proposeDest) under one ending in .ISO or, a raw dump, .BIN. A disc is one file:
+ * .cue, .ccd and .sub files chosen with it are not uploaded (lib/cdimage). Images of the
+ * kind of the folder the page shows go into that folder, the others to the top of their kind.
  */
 export function UploadImagesDialog({
   files, folder, onClose,
@@ -63,27 +90,45 @@ export function UploadImagesDialog({
   const confirm = useConfirm();
   const [items, setItems] = useState<Item[]>([]);
   const [running, setRunning] = useState(false);
+  /** the chosen files are being looked at (the first bytes of each, a cue's text) */
+  const [reading, setReading] = useState(false);
+  const [skipped, setSkipped] = useState(NO_SKIPPED);
   const current = useRef<Upload | null>(null);
   const stop = useRef(false);
 
   useEffect(() => {
-    if (files) {
+    if (!files) return;
+    let stale = false;
+    setItems([]);
+    setSkipped(NO_SKIPPED);
+    setRunning(false);
+    setReading(true);
+    void sortFiles(files).then(({ images, ...rest }) => {
+      if (stale) return;
       setItems(
-        files.map((file) => {
-          const dest = proposeDest(file, folder);
+        images.map(({ file, raw, audio, others }) => {
+          const dest = proposeDest(file, raw, folder);
+          const cdExt = proposeCdExt(file, raw);
           return {
             key: itemKey++,
             file,
-            name: proposeImageName(file.name, imageExt(dest)),
+            name: proposeImageName(file.name, extOf({ dest, cdExt })),
             dest,
+            raw,
+            cdExt,
+            cueNote: cueNote(audio, others),
             status: "pending",
             progress: 0,
             error: null,
           };
         }),
       );
-      setRunning(false);
-    }
+      setSkipped(rest);
+      setReading(false);
+    });
+    return () => {
+      stale = true;
+    };
   }, [files]);
 
   if (!state) return null;
@@ -93,12 +138,12 @@ export function UploadImagesDialog({
     setItems((list) => list.map((it) => (it.key === key ? { ...it, ...p } : it)));
 
   const target = (dest: Dest): FolderId => (folder.split("/")[0] === dest ? folder : dest);
-  const finalName = (it: Item) => asImageName(it.name, imageExt(it.dest));
+  const finalName = (it: Item) => asImageName(it.name, extOf(it));
   const idOf = (it: Item) => `${target(it.dest)}/${finalName(it)}`;
   /** Another kind: a name that ended as the old kind's do ends as the new one's. */
   const setDest = (it: Item, dest: Dest) => {
-    const was = imageExt(it.dest);
-    const name = it.name.endsWith(was) ? it.name.slice(0, -was.length) + imageExt(dest) : it.name;
+    const was = extOf(it);
+    const name = it.name.endsWith(was) ? it.name.slice(0, -was.length) + extOf({ ...it, dest }) : it.name;
     patch(it.key, { dest, name, status: "pending", error: null });
   };
 
@@ -119,14 +164,22 @@ export function UploadImagesDialog({
           : size % 512
           ? "Not a hard disk image: its size is not a whole number of 512-byte sectors."
           : null);
-  /** The same for a CD image: a plain ISO file is whole 2048-byte sectors, 17 at least. */
-  const badCd = (size: number): string | null =>
+  /** The same for a CD image: a plain one is whole 2048-byte sectors, a raw dump whole
+   *  2352-byte ones, 17 at least of either. The board would take a file of a raw dump's
+   *  size that is none, but its drive would not: that is said here. */
+  const badCd = ({ raw, file: { size } }: Item): string | null =>
     badOnCard(size) ??
-    (size < CD_MIN
-      ? `Too small for a CD image (${formatSize(CD_MIN)} at least).`
+    (raw
+      ? size < RAW_MIN
+        ? `Too small for a raw CD image (${formatSize(RAW_MIN)} at least).`
+        : null
       : size % CD_SECTOR
-        ? "Not a CD image: its size is not a whole number of 2048-byte sectors. Only plain .ISO files work, not BIN/CUE or other formats."
-        : null);
+        ? size % RAW_SECTOR === 0
+          ? "Not a CD image: its size is not a whole number of 2048-byte sectors, and it does not start as a raw dump (2352-byte sectors) does."
+          : "Not a CD image: its size is not a whole number of 2048-byte sectors, nor of a raw dump's 2352-byte ones."
+        : size < CD_MIN
+          ? `Too small for a CD image (${formatSize(CD_MIN)} at least).`
+          : null);
 
   const todo = items.filter((it) => it.status !== "done");
   const problems = new Map<number, string>();
@@ -136,8 +189,8 @@ export function UploadImagesDialog({
     const final = finalName(it);
     const id = idOf(it);
     const existing = state.images.find((im) => im.id === id);
-    const nameErr = imageNameError(final, imageExt(it.dest));
-    const hd = it.dest === "hdd" ? badHd(it.file.size) : it.dest === "cdrom" ? badCd(it.file.size) : null;
+    const nameErr = imageNameError(final, extOf(it));
+    const hd = it.dest === "hdd" ? badHd(it.file.size) : it.dest === "cdrom" ? badCd(it) : null;
     if (nameErr) problems.set(it.key, nameErr);
     else if (items.some((o) => o.key !== it.key && idOf(o) === id)) problems.set(it.key, "The same name is used twice");
     else if (hd) problems.set(it.key, hd);
@@ -243,10 +296,11 @@ export function UploadImagesDialog({
     <Dialog open={files !== null} onOpenChange={(o) => !o && close()}>
       <DialogContent className="max-w-xl" onInteractOutside={(e) => running && e.preventDefault()}>
         <DialogHeader>
-          <DialogTitle>Upload {items.length === 1 ? "a disk image" : `${items.length} disk images`}</DialogTitle>
+          <DialogTitle>Upload {items.length === 1 ? "a disk image" : reading ? "disk images" : `${items.length} disk images`}</DialogTitle>
           <DialogDescription>
             Raw floppy or hard disk image files, stored on the SD card under an 8.3 name ending in .IMG, and CD images:
-            plain .ISO files, stored under a name ending in .ISO. Floppy images are a standard floppy size up to 3.84 MB
+            plain .ISO files or raw dumps (the .BIN of a BIN/CUE, a CloneCD .IMG; one file a disc, no .cue needed),
+            stored under a name ending in .ISO or .BIN. Floppy images are a standard floppy size up to 3.84 MB
             <span data-testid="hd-limit">{sd.fs ? `; hard disk images go up to ${formatSize(sd.max_image)} on this card, and so do CD images` : ""}</span>.
           </DialogDescription>
         </DialogHeader>
@@ -314,11 +368,30 @@ export function UploadImagesDialog({
                 {it.status === "pending" && !problem && notes.has(it.key) && (
                   <p className="text-xs text-muted-foreground">{notes.get(it.key)}</p>
                 )}
+                {it.status !== "done" && it.dest === "cdrom" && it.cueNote && (
+                  <p className="text-xs text-warning-foreground" data-testid="cue-note">{it.cueNote}</p>
+                )}
               </li>
             );
           })}
-          {items.length === 0 && <li className="text-sm text-muted-foreground">No files left to upload.</li>}
+          {items.length === 0 && (
+            <li className="text-sm text-muted-foreground">{reading ? "Looking at the files…" : "No files left to upload."}</li>
+          )}
         </ul>
+
+        {skipped.companions.length + skipped.tracks.length + skipped.audioOnly.length > 0 && (
+          <div className="flex flex-col gap-1 text-xs text-muted-foreground" data-testid="upload-skipped">
+            {skipped.companions.length > 0 && (
+              <p>Not needed, not uploaded: {skipped.companions.join(", ")}. A disc is one image file here.</p>
+            )}
+            {skipped.tracks.length > 0 && (
+              <p>Not uploaded, tracks that are not the disc's data: {skipped.tracks.join(", ")}.</p>
+            )}
+            {skipped.audioOnly.length > 0 && (
+              <p>{skipped.audioOnly.join(", ")}: an audio disc, with no data track. The drive has no CD audio.</p>
+            )}
+          </div>
+        )}
 
         {noRoom && (
           <p className="text-xs text-destructive">

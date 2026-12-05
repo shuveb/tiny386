@@ -471,7 +471,7 @@ static int pick_image(int drive)
 			put(2, 3, C_TITLE, "Too many images or folders on the card: not all are listed");
 		} else {
 			put(2, 3, C_TITLE, kind == DM_FLOPPY ? "Built-in images, and FLOPPY on the SD card"
-			    : kind == DM_CD ? "CD images (.ISO) in CDROM on the SD card"
+			    : kind == DM_CD ? "CD images (.ISO, .BIN) in CDROM on the SD card"
 			    : "Built-in images, and HDD on the SD card");
 		}
 		for (int r = 0; r < visible && top + r < n; r++) {
@@ -508,7 +508,7 @@ static int pick_image(int drive)
 			put(5, 4, C_DIM, "Nothing in this folder.");
 		else if (n == 1)
 			put(5, 4, C_DIM, kind == DM_FLOPPY ? "No floppy images. Put them in FLOPPY on the SD card"
-				: kind == DM_CD ? "No CD images. Put .ISO files in CDROM on the SD card"
+				: kind == DM_CD ? "No CD images. Put .ISO or .BIN files in CDROM on the SD card"
 				: "No hard disk images. Put them in HDD on the SD card");
 		if (n > visible)
 			putf(ROWS - 3, 4, C_DIM, "%d of %d", sel + 1, n);

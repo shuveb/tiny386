@@ -14,14 +14,20 @@ upload) also carries `"code": "exists"`, so that a client can tell it from the o
 An image is named by `<dir>/<name>`: `dir` is `floppy` (`/sdcard/FLOPPY`), `hdd`
 (`/sdcard/HDD`), `cdrom` (`/sdcard/CDROM`) or `builtin` (on-board flash, read-only), in
 lower case. `name` is an upper-case 8.3 file name ending in `.IMG` (`GAMES.IMG`) under
-`floppy` and `hdd`, and in `.ISO` (`QUAKE.ISO`) under `cdrom`: only `*.IMG` files are
-listed as images there, only `*.ISO` files under `cdrom`, and a name with another ending
-for its top folder answers 400 (`cdrom/GAMES.IMG`, `hdd/QUAKE.ISO`). Built-in images are
+`floppy` and `hdd`, and in `.ISO` or `.BIN` (`QUAKE.ISO`, `WOLF3D.BIN`) under `cdrom`: only `*.IMG` files are
+listed as images there, only `*.ISO` and `*.BIN` files under `cdrom`, and a name with another ending
+for its top folder answers 400 (`cdrom/GAMES.IMG`, `hdd/QUAKE.ISO`, `hdd/WOLF3D.BIN`). Built-in images are
 shown the same way (`builtin/FREEDOS.IMG` for `/spiflash/freedos.img`); only their names
 are matched without regard to case.
 
-**CD images** are plain ISO files: the disc's 2048-byte sectors one after the other. No
-BIN/CUE, no audio tracks. There are no built-in CD images.
+**CD images** are one file a disc, of one of two kinds: a plain ISO file (the disc's
+2048-byte sectors one after the other), or a raw dump (2352-byte sectors, each
+beginning with the 12 sync bytes `00 FF FF FF FF FF FF FF FF FF FF 00`: the `.bin` of a
+BIN/CUE, CloneCD's `.img`). `.BIN` is meant for a raw dump and `.ISO` for a plain file,
+but the drive tells the two by the file's first sector, not by its name. A cue sheet is
+never stored or needed (nor a `.ccd` or `.sub`), there is no folder per disc, and audio
+tracks do not play: of a disc with music, the data works. There are no built-in CD
+images.
 
 Under `floppy`, `hdd` and `cdrom` there can be **folders**, up to 4 below each other
 (`state.folder_depth`): an image in one is `hdd/DOS/GAMES.IMG`, and the folder itself is
@@ -133,7 +139,9 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
 - `PUT /api/drive/{a|b|c|d|e}` body `{"image": "hdd/GAMES.IMG"}` attaches, `{"image": null}`
   empties the drive. a/b take `floppy` kind images, c/d take `hd` kind, e takes `cd`
   kind (`{"image": "cdrom/GAME.ISO"}` puts a disc in, `{"image": null}` ejects it); an
-  image of another kind answers 400. Floppy and CD changes
+  image of another kind answers 400, and so does a CD image the drive cannot read: one
+  whose size is a whole number of 2352-byte sectors but not of 2048-byte ones, and that
+  does not begin with the sync bytes of a raw dump. Floppy and CD changes
   are live: the PC is not reset, and sees the new disc at its next access. **c/d reset the emulated PC.** 404 when there is no such image, 409 when the image is busy or already in
   another drive, 413 when it is bigger than the emulated drive can use (128 GiB). Returns `{"ok": true}`.
 - `POST /api/reset` resets the emulated PC.
@@ -157,14 +165,16 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   `cdrom`, or a folder under one of them (`/api/images/hdd/DOS/NEW.IMG`,
   `/api/images/cdrom/GAMES/QUAKE.ISO`; 404 when the folder is
   not there: an upload makes no folders). The name ends in `.IMG` under `floppy` and
-  `hdd` and in `.ISO` under `cdrom` (400 otherwise).
+  `hdd` and in `.ISO` or `.BIN` under `cdrom` (400 otherwise).
   `Content-Length` is required. Floppy images must be a standard floppy size (160 KB to
   3.84 MB: 163840, 184320, 327680, 368640, 737280, 1228800, 1474560, 1763328, 1802240,
   1884160, 2949120 ... 3932160); hard disk images are 2064384 bytes (4 cylinders) to
   `sd.max_image` and a multiple of 512 (413 above that); CD images are a whole number
-  of 2048-byte sectors, 34816 bytes (17 sectors) to `sd.max_image` (413 above that;
-  400 "Not the size of a CD image" for the others); the firmware answers 400
-  otherwise, after reading the whole body. What is in the file is not looked at. One request carries at most 4 GB less one
+  of 2048-byte sectors, 34816 bytes (17 sectors) at least, or, a raw dump, a whole
+  number of 2352-byte sectors, 39984 bytes (17 sectors) at least, and `sd.max_image`
+  at most (413 above that; 400 "Not the size of a CD image" for the others, whatever
+  the name ends in); the firmware answers 400
+  otherwise, after reading the whole body. What is in the file is not looked at when it is uploaded. One request carries at most 4 GB less one
   byte (the server's own 413 above that): bigger images go in parts, below. Add `?overwrite=1` to replace an existing image (without
   it 409 with `"code": "exists"` in the body beside `error`; the other 409s, an image
   in a drive or busy, have no `code`). The new image is complete on the card before the old one goes, so a broken
@@ -172,7 +182,7 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   1 MB whatever it replaces (507; also when the card fills up while the image arrives).
   If the board loses power just as the new image takes the old one's name, the old
   one is listed as `RESCUE0.IMG` (to `RESCUE9.IMG`) at the next start; a CD image as
-  `RESCUE0.ISO` (to `RESCUE9.ISO`). All of this is the same for the three kinds.
+  `RESCUE0.ISO` (to `RESCUE9.ISO`), also one that was called `.BIN`. All of this is the same for the three kinds.
 - **In parts:** `PUT /api/images/{dir}/{name}?offset=N&total=T`, raw body = the bytes
   of the image from `N` on; `T` is the size of the whole image and the same in every
   part. Any upload that starts at 0 (the first part, or a whole
@@ -198,7 +208,8 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   image is in a drive.
 - `DELETE /api/images/{dir}/{name}` deletes. 409 when in use or busy; 400 for built-in.
 - A CD image is uploaded, downloaded, renamed, moved and deleted like the others, and
-  like them not while it is in its drive (409).
+  like them not while it is in its drive (409). A download is the file as it is
+  stored: a raw dump stays one.
 
 ## Folders of images
 
@@ -206,13 +217,14 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   into must be there (404). 409 with `"code": "exists"` when the name is taken, 400
   for a bad name, a fifth level, or when 64 folders are there.
 - `DELETE /api/folders/hdd/DOS` deletes an empty folder (409 when something is in it).
-  With `?recursive=1` the images and folders in it are deleted too. Every `*.IMG` in it (under `cdrom`: every `*.ISO`) goes, also one a
+  With `?recursive=1` the images and folders in it are deleted too. Every `*.IMG` in it (under `cdrom`: every `*.ISO` and `*.BIN`) goes, also one a
   cut list (`truncated`) did not show. Files that are not images are never deleted: they stay, the folders
   they are in with them, and the answer is 409 saying so (everything else in it is
   gone by then).
   409 without anything deleted when an image in the folder is in a drive or busy.
 - `POST /api/move` body `{"from": "hdd/A.IMG", "to": "hdd/DOS/B.IMG"}` renames or moves
-  an image (both ids end in `.IMG`, or both in `.ISO` under `cdrom`; 400 for a name
+  an image (both ids end in `.IMG`, or, under `cdrom`, each in `.ISO` or `.BIN`: a CD image
+  can be renamed from one to the other; 400 for a name
   that does not end as its top folder wants), or, with two folder ids
   (`{"from": "hdd/DOS", "to": "hdd/OLD/DOS"}`), a folder with all that is in it.
   The same id twice does nothing (200). 404 when `from` or the folder `to` goes into

@@ -1998,7 +1998,40 @@ typedef struct BlockDeviceFile {
     int64_t nb_sectors;
     BlockDeviceModeEnum mode;
     uint8_t **sector_table;
+    /* a CD image of raw 2352-byte sectors (a BIN, a CloneCD IMG): where a
+       sector's 2048 data bytes begin, 16 (Mode 1) or 24 (Mode 2 XA); 0 for
+       a plain image (bf_cd_detect()) */
+    int raw_hdr;
 } BlockDeviceFile;
+
+#define CD_RAW_SECTOR 2352
+
+/* Is the CD image in bf->f a dump of raw sectors?  Sets raw_hdr and
+   nb_sectors (still in 512-byte units: four to a CD sector). */
+static void bf_cd_detect(BlockDeviceFile *bf, int64_t file_size)
+{
+    static const uint8_t sync[12] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                      0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+    uint8_t head[16], id[6];
+
+    bf->raw_hdr = 0;
+    bf->nb_sectors = file_size / 512;
+    if (!bf->f || file_size < CD_RAW_SECTOR || file_size % CD_RAW_SECTOR)
+        return;
+    fseeko(bf->f, 0, SEEK_SET);
+    if (fread(head, 1, 16, bf->f) != 16 || memcmp(head, sync, 12) != 0)
+        return;
+    /* by the mode byte; and when the volume descriptor ("CD001" in sector
+       16) is where the other mode has its data, by that */
+    bf->raw_hdr = head[15] == 2 ? 24 : 16;
+    for (int hdr = 16; hdr <= 24; hdr += 8) {
+        fseeko(bf->f, (int64_t) 16 * CD_RAW_SECTOR + hdr, SEEK_SET);
+        if (fread(id, 1, 6, bf->f) == 6 && memcmp(id + 1, "CD001", 5) == 0)
+            bf->raw_hdr = hdr;
+    }
+    bf->nb_sectors = file_size / CD_RAW_SECTOR * 4;
+    fprintf(stderr, "ide: CD image of raw sectors, data at byte %d\n", bf->raw_hdr);
+}
 
 static int64_t bf_get_sector_count(BlockDevice *bs)
 {
@@ -2044,6 +2077,16 @@ static int bf_read_async(BlockDevice *bs,
             }
             sector_num++;
             buf += SECTOR_SIZE;
+        }
+    } else if (bf->raw_hdr) {
+        /* whole CD sectors only (cd_read_sector()), each from inside its
+           raw sector */
+        if ((sector_num & 3) || (n & 3) || sector_num + n > (uint64_t) bf->nb_sectors)
+            return -1;
+        for (; n > 0; n -= 4, sector_num += 4, buf += 2048) {
+            fseeko(bf->f, (int64_t) (sector_num >> 2) * CD_RAW_SECTOR + bf->raw_hdr, SEEK_SET);
+            if (fread(buf, 1, 2048, bf->f) != 2048)
+                return -1;
         }
     } else {
         fseeko(bf->f, bf->start_offset + sector_num * SECTOR_SIZE, SEEK_SET);
@@ -2441,6 +2484,11 @@ int ide_attach_cd(IDEIFState *s, int drive, const char *filename)
         bs = block_device_init_ciso(filename);
 #else
         bs = block_device_init(filename, BF_MODE_RO);
+        BlockDeviceFile *bf = bs->opaque;
+        if (!bf->start_offset) {
+            fseeko(bf->f, 0, SEEK_END);
+            bf_cd_detect(bf, ftello(bf->f));
+        }
 #endif
     }
     s->drives[drive] = ide_cddrive_init(s, bs);
@@ -2495,11 +2543,11 @@ static int block_device_reinit(BlockDevice *bs, const char *filename)
         }
     }
 
-    bf->nb_sectors = file_size / 512;
     if (bf->f)
         fclose(bf->f);
     bf->f = f;
     bf->start_offset = 0;
+    bf_cd_detect(bf, file_size);
     return 0;
 }
 

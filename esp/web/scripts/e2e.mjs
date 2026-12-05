@@ -316,7 +316,8 @@ try {
   await expect(row("floppy/BIG384.IMG").getByText("3.75 MB"), "the mock takes a 3.84 MB floppy image");
 
   // 3 MB file is taken for a hard disk; 507 when the card is full.
-  await chooseImages(img("big.bin", 3 * 1024 * 1024));
+  // (not called .bin: that would be a CD image)
+  await chooseImages(img("big.dsk", 3 * 1024 * 1024));
   check((await kindSelect().inputValue()) === "hdd", "3 MB file is taken for a hard disk");
   check((await nameInput().inputValue()) === "BIG.IMG", "the proposed name ends in .IMG (BIG.IMG)");
   await expect(queue().getByText("3 MB → Hard disk"), "a hard disk image chosen among the floppies goes to the hard disks");
@@ -1206,7 +1207,7 @@ try {
 
   // Images: the CD-ROM list.
   await page.getByRole("link", { name: "Images", exact: true }).click();
-  await expect(page.getByTestId("top-cdrom").getByText("3", { exact: true }), "the CD-ROM tab counts its images, the one in a folder too");
+  await expect(page.getByTestId("top-cdrom").getByText("4", { exact: true }), "the CD-ROM tab counts its images, the one in a folder too");
   await goTop("cdrom");
   check(page.url().endsWith("#/images/cdrom"), "the CD-ROM list is in the URL hash");
   await expect(row("cdrom/FD14LIVE.ISO").getByText("394 MB"), "a CD image is listed with its size");
@@ -1325,6 +1326,192 @@ try {
   check(cdParts.length === 3, `it went in three parts (${cdParts.length})`);
   check((await mock("")).last.sha256 === PARTS_SHA, "and arrived whole (SHA-256)");
 
+  // ---- raw dumps: BIN/CUE, CloneCD ------------------------------------------
+  const RAW = 2352;
+  /** A raw dump of `sectors` sectors: each begins with the sync bytes and a Mode 1 header. */
+  const rawImg = (name, sectors) => {
+    const buffer = Buffer.alloc(sectors * RAW, 0x55);
+    for (let i = 0; i < sectors; i++) {
+      Buffer.from([0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 2, i, 1]).copy(buffer, i * RAW);
+    }
+    return { name, mimeType: "application/octet-stream", buffer };
+  };
+  const text = (name, body) => ({ name, mimeType: "text/plain", buffer: Buffer.from(body) });
+  /** PUT bytes of the test's own: [status, JSON]. */
+  const put = async (path, buffer) => {
+    const res = await fetch(BASE + path, { method: "PUT", body: buffer });
+    return [res.status, await res.json()];
+  };
+  const putsOf = (from) => requests.slice(from).filter((q) => q.startsWith(`PUT ${BASE}/api/images/`)).map((q) => q.slice(`PUT ${BASE}/api/images/`.length));
+  st0 = await boardState();
+  check(st0.images.some((im) => im.id === "cdrom/WOLF3D.BIN" && im.kind === "cd"), "state: a .BIN under cdrom is a CD image");
+  await expect(row("cdrom/WOLF3D.BIN").getByText("20.2 MB"), "a .BIN is listed among the CD images");
+  check((await row("cdrom/WOLF3D.BIN").getByRole("link", { name: /Browse/ }).count()) === 0, "no Browse for a .BIN either");
+  rr = await direct("GET", "/api/fs/cdrom/WOLF3D.BIN?path=/", 0);
+  check(rr[0] === 400 && rr[1].error === "CD images cannot be looked into", "inside a .BIN: refused as for an .ISO (400)");
+
+  // A raw .bin alone: a CD image, called .BIN.
+  let from = requests.length;
+  await chooseImages(rawImg("Wolf Raw.bin", 20));
+  check((await kindSelect().inputValue()) === "cdrom", "a raw .bin is taken for a CD image");
+  check((await nameInput().inputValue()) === "WOLFRAW.BIN", `and proposed a name ending in .BIN (${await nameInput().inputValue()})`);
+  check((await dialog().getByTestId("upload-skipped").count()) === 0 && (await dialog().getByTestId("cue-note").count()) === 0, "a .bin without a cue: nothing is said about one");
+  await expect(dialog().getByText(/raw dumps \(the \.BIN of a BIN\/CUE, a CloneCD \.IMG; one file a disc, no \.cue needed\)/), "the dialog says what a raw dump is");
+  await uploadButton().click();
+  await expect(row("cdrom/WOLFRAW.BIN").getByText("45.9 KB"), "raw .bin uploaded");
+  check(putsOf(from).join() === "cdrom/WOLFRAW.BIN", "it went to /api/images/cdrom/WOLFRAW.BIN");
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/WOLFRAW.BIN" });
+  check(rr[0] === 200, "the CD-ROM drive takes the raw dump (200)");
+  await json("PUT", "/api/drive/e", { image: null });
+
+  // .bin and .cue together: the cue is read, not uploaded; audio tracks are said.
+  const cueAudio = ['FILE "Game Disc.bin" BINARY', "  TRACK 01 MODE1/2352", "    INDEX 01 00:00:00",
+    ...Array.from({ length: 11 }, (_, i) => `  TRACK ${String(i + 2).padStart(2, "0")} AUDIO\r\n    INDEX 01 0${i}:10:00`)].join("\r\n");
+  from = requests.length;
+  await chooseImages([text("Game Disc.cue", cueAudio), rawImg("Game Disc.bin", 30)]);
+  await expect(dialog().getByText("Upload a disk image"), "bin + cue: one image to upload");
+  check((await queue().locator("li").count()) === 1, "bin + cue: the cue is no row of the list");
+  check((await nameInput().inputValue()) === "GAMEDISC.BIN" && (await kindSelect().inputValue()) === "cdrom", "bin + cue: the bin is a CD image called .BIN");
+  await expect(dialog().getByTestId("upload-skipped").getByText("Not needed, not uploaded: Game Disc.cue. A disc is one image file here."), "bin + cue: says quietly that the cue is not needed");
+  await expect(dialog().getByTestId("cue-note").getByText("This disc has 11 audio tracks: its data will work, its music will not play (the drive has no CD audio)."), "bin + cue: the audio tracks are said on the row");
+  check((await dialog().getByTestId("upload-problem").count()) === 0 && (await dialog().getByTestId("upload-error").count()) === 0, "bin + cue: nothing is shown as failed or unsupported");
+  await shot(page, "33-cd-bin-cue");
+  await uploadButton().click();
+  await expect(row("cdrom/GAMEDISC.BIN"), "bin + cue: the bin is uploaded");
+  await gone(dialog(), "bin + cue: dialog closed");
+  check(putsOf(from).join() === "cdrom/GAMEDISC.BIN", `bin + cue: only the bin was sent (${putsOf(from).join(" ")})`);
+  check(!(await boardState()).images.some((im) => /CUE/.test(im.name)), "bin + cue: no cue on the card");
+
+  // A cue of one data track: nothing to warn about. One audio track: singular.
+  await chooseImages([rawImg("plain.bin", 20), text("plain.cue", 'FILE "plain.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')]);
+  await expect(dialog().getByTestId("upload-skipped").getByText(/plain\.cue/), "data-only cue: set aside");
+  check((await dialog().getByTestId("cue-note").count()) === 0, "data-only cue: no note about audio");
+  await closeDialog();
+  // (the image was renamed after the cue was written: the one called as the cue is)
+  await chooseImages([rawImg("renamed.bin", 20), text("renamed.cue", 'FILE "ORIGINAL.BIN" BINARY\n  TRACK 01 MODE1/2352\n  TRACK 02 AUDIO\n')]);
+  await expect(dialog().getByTestId("cue-note").getByText(/This disc has 1 audio track:/), "a cue naming another file: matched by its own name, one audio track said");
+  await closeDialog();
+
+  // CloneCD: .img + .ccd + .sub. The .img is a CD by its content, called .BIN.
+  from = requests.length;
+  await goTop("floppy");
+  await chooseImages([rawImg("clone.img", 25), text("clone.ccd", "[CloneCD]\r\nVersion=3\r\n"), { name: "clone.sub", mimeType: "application/octet-stream", buffer: Buffer.alloc(25 * 96) }]);
+  check((await queue().locator("li").count()) === 1, "CloneCD: one row, the image");
+  check((await kindSelect().inputValue()) === "cdrom", "CloneCD: a .img that begins as a raw sector is taken for a CD image, also among the floppies");
+  check((await nameInput().inputValue()) === "CLONE.BIN", `CloneCD: it is called .BIN (${await nameInput().inputValue()})`);
+  await expect(queue().getByText("57.4 KB → CD-ROM"), "CloneCD: it goes to the CD images");
+  await expect(dialog().getByTestId("upload-skipped").getByText("Not needed, not uploaded: clone.ccd, clone.sub."), "CloneCD: .ccd and .sub are set aside");
+  await uploadButton().click();
+  await gone(dialog(), "CloneCD: uploaded");
+  check(putsOf(from).join() === "cdrom/CLONE.BIN", `CloneCD: only the image was sent, as cdrom/CLONE.BIN (${putsOf(from).join(" ")})`);
+  // a .img of that size without the sync bytes stays what its size says
+  await chooseImages(img("notcd.img", 1474560));
+  check((await kindSelect().inputValue()) === "floppy" && (await nameInput().inputValue()) === "NOTCD.IMG", "a .img that does not begin as a raw sector is no CD image");
+  await closeDialog();
+  await goTop("cdrom");
+
+  // A cue with one file per track: only the data track's file is the disc.
+  const cueMulti = ['FILE "Multi (Track 1).bin" BINARY', "  TRACK 01 MODE1/2352", "    INDEX 01 00:00:00",
+    'FILE "Multi (Track 2).bin" BINARY', "  TRACK 02 AUDIO", "    INDEX 00 00:00:00", "    INDEX 01 00:02:00",
+    'FILE "Multi (Track 3).bin" BINARY', "  TRACK 03 AUDIO", "    INDEX 01 00:00:00"].join("\n");
+  from = requests.length;
+  await chooseImages([
+    { name: "Multi (Track 2).bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(40 * RAW, 3) },
+    rawImg("Multi (Track 1).bin", 30),
+    { name: "Multi (Track 3).bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(50 * RAW, 4) },
+    text("Multi.cue", cueMulti),
+  ]);
+  await expect(dialog().getByTestId("cue-note").getByText(/The cue names 3 files, one per track: only this one, the data track, is the disc\. The others are not uploaded\./), "multi-file cue: the row says only the data track is the disc");
+  await expect(dialog().getByTestId("cue-note").getByText(/This disc has 2 audio tracks/), "multi-file cue: the audio tracks are said too");
+  check((await queue().locator("li").count()) === 1, "multi-file cue: one row, the data track's file");
+  check(await dialog().getByTestId("queued-Multi (Track 1).bin").isVisible(), "multi-file cue: it is track 1's file");
+  await expect(dialog().getByTestId("upload-skipped").getByText("Not uploaded, tracks that are not the disc's data: Multi (Track 2).bin, Multi (Track 3).bin."), "multi-file cue: the other bins are left out, and said");
+  check((await dialog().getByTestId("upload-problem").count()) === 0, "multi-file cue: the audio bins are not shown as bad files");
+  await shot(page, "34-cd-multi-cue");
+  await nameInput().fill("MULTI.BIN");
+  await uploadButton().click();
+  await expect(row("cdrom/MULTI.BIN"), "multi-file cue: the data track is uploaded");
+  check(putsOf(from).join() === "cdrom/MULTI.BIN", `multi-file cue: nothing else was sent (${putsOf(from).join(" ")})`);
+  // an audio disc: nothing of it is uploaded
+  await chooseImages([text("music.cue", 'FILE "music.bin" BINARY\n  TRACK 01 AUDIO\n  TRACK 02 AUDIO\n'), { name: "music.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(20 * RAW, 9) }]);
+  await expect(dialog().getByTestId("upload-skipped").getByText("music.cue: an audio disc, with no data track. The drive has no CD audio."), "audio-only cue: said");
+  await expect(dialog().getByText("No files left to upload."), "audio-only cue: nothing to upload");
+  check(await uploadButton().isDisabled(), "audio-only cue: upload disabled");
+  await closeDialog();
+  // a cue alone
+  await chooseImages(text("alone.cue", cueAudio));
+  await expect(dialog().getByTestId("upload-skipped").getByText(/Not needed, not uploaded: alone\.cue/), "a cue alone: set aside, nothing to upload");
+  check(await uploadButton().isDisabled(), "a cue alone: upload disabled");
+  await closeDialog();
+
+  // A .bin that is no raw dump: a plain image when it is whole 2048-byte sectors, else its size is the problem.
+  await chooseImages(img("plain2048.bin", 20 * SECTOR));
+  check((await kindSelect().inputValue()) === "cdrom" && (await nameInput().inputValue()) === "PLAIN204.ISO", `a .bin of whole 2048-byte sectors without sync bytes is a plain image, called .ISO (${await nameInput().inputValue()})`);
+  check(!(await uploadButton().isDisabled()), "and can be uploaded");
+  await closeDialog();
+  await chooseImages(img("nosync.bin", 20 * RAW));
+  await expect(dialog().getByTestId("upload-problem").getByText(/does not start as a raw dump \(2352-byte sectors\) does/), "a .bin of a raw dump's size without the sync bytes: problem shown");
+  check(await uploadButton().isDisabled(), "upload disabled for it");
+  await closeDialog();
+  await chooseImages(img("odd.bin", 20 * RAW + 100));
+  await expect(dialog().getByTestId("upload-problem").getByText(/not a whole number of 2048-byte sectors, nor of a raw dump's 2352-byte ones/), "a .bin of neither size: problem shown");
+  check(await uploadButton().isDisabled(), "upload disabled for it");
+  await closeDialog();
+  await chooseImages(rawImg("short.bin", 16));
+  await expect(dialog().getByTestId("upload-problem").getByText("Too small for a raw CD image (39 KB at least)."), "a raw dump of 16 sectors: too small");
+  await closeDialog();
+  // The board's own rules.
+  rr = await direct("PUT", "/api/images/cdrom/R17.BIN", 17 * RAW);
+  check(rr[0] === 200, "17 sectors of 2352 bytes are taken (200)");
+  rr = await direct("PUT", "/api/images/cdrom/R16.BIN", 16 * RAW);
+  check(rr[0] === 400 && rr[1].error === "Not the size of a CD image", `16 sectors of 2352 bytes are refused (400: ${rr[1].error})`);
+  rr = await direct("PUT", "/api/images/cdrom/RODD.BIN", 20 * RAW + 100);
+  check(rr[0] === 400 && rr[1].error === "Not the size of a CD image", "a size of neither kind is refused (400)");
+  rr = await direct("PUT", "/api/images/cdrom/P2048.BIN", 20 * SECTOR);
+  check(rr[0] === 200, "a .BIN name with a plain image's size is taken: the name does not decide (200)");
+  rr = await direct("PUT", "/api/images/cdrom/RAWSIZE.ISO", 20 * RAW);
+  check(rr[0] === 200, "and an .ISO name with a raw dump's size (200)");
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/RAWSIZE.ISO" });
+  check(rr[0] === 400 && /not a CD image/.test(rr[1].error), `the drive refuses a file of a raw dump's size that does not begin as one (400: ${rr[1].error})`);
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/P2048.BIN" });
+  check(rr[0] === 200, "the drive takes a plain image called .BIN (200)");
+  await json("PUT", "/api/drive/e", { image: null });
+  rr = await put("/api/images/cdrom/RAWOK.ISO", rawImg("x", 20).buffer);
+  check(rr[0] === 200 && (await json("PUT", "/api/drive/e", { image: "cdrom/RAWOK.ISO" }))[0] === 200, "the drive takes a raw dump called .ISO (200)");
+  await json("PUT", "/api/drive/e", { image: null });
+  rr = await direct("PUT", "/api/images/hdd/WRONG.BIN", 2064384);
+  check(rr[0] === 400, "a .BIN name under hdd is refused (400)");
+  rr = await direct("PUT", "/api/images/cdrom/STILL.IMG", 20 * RAW);
+  check(rr[0] === 400, "cdrom/X.IMG is still refused (400)");
+  // Rename between .ISO and .BIN.
+  rr = await json("POST", "/api/move", { from: "cdrom/R17.BIN", to: "cdrom/R17.ISO" });
+  check(rr[0] === 200 && (await hasImage("cdrom/R17.ISO")), "the API renames a CD image from .BIN to .ISO");
+  rr = await json("POST", "/api/move", { from: "cdrom/R17.ISO", to: "cdrom/GAMES/R17.BIN" });
+  check(rr[0] === 200 && (await hasImage("cdrom/GAMES/R17.BIN")), "and moves it into a folder under the other ending");
+  rr = await json("POST", "/api/move", { from: "cdrom/GAMES/R17.BIN", to: "cdrom/GAMES/R17.IMG" });
+  check(rr[0] === 400, "but not to .IMG (400)");
+  await row("cdrom/WOLF3D.BIN").getByRole("button", { name: "Rename WOLF3D.BIN" }).click();
+  await expect(dialog().getByText(/An 8\.3 name ending in \.ISO or \.BIN/), "rename: says both endings");
+  await dialog().locator("#name-field").fill("wolf");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(row("cdrom/WOLF.BIN"), "rename without an ending: a .BIN stays .BIN");
+  await row("cdrom/WOLF.BIN").getByRole("button", { name: "Rename WOLF.BIN" }).click();
+  await dialog().locator("#name-field").fill("WOLF.ISO");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(row("cdrom/WOLF.ISO"), "rename: .BIN to .ISO from the page");
+  await row("cdrom/WOLF.ISO").getByRole("button", { name: "Rename WOLF.ISO" }).click();
+  await dialog().locator("#name-field").fill("WOLF.IMG");
+  await expect(dialog().getByText("CD image names end in .ISO or .BIN"), "rename: .IMG is refused, both endings named");
+  await dialog().locator("#name-field").fill("WOLF3D.BIN");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(row("cdrom/WOLF3D.BIN"), "rename: .ISO to .BIN from the page");
+  // A folder is deleted with the .BIN in it.
+  rr = await json("DELETE", "/api/folders/cdrom/GAMES?recursive=1");
+  check(rr[0] === 200 && !(await hasImage("cdrom/GAMES/R17.BIN")) && !(await hasImage("cdrom/GAMES/QUAKE.ISO")), "a folder is deleted with the .ISO and the .BIN in it");
+  rr = await json("POST", "/api/folders", { path: "cdrom/GAMES" });
+  check(rr[0] === 200, "(the folder is made again for what follows)");
+  await put("/api/images/cdrom/GAMES/QUAKE.ISO", Buffer.alloc(17 * SECTOR));
+
   // Rename: the name ends in .ISO.
   await row("cdrom/DRIVERS.ISO").getByRole("button", { name: "Rename DRIVERS.ISO" }).click();
   await expect(dialog().getByText(/An 8\.3 name ending in \.ISO/), "rename: says the name ends in .ISO");
@@ -1378,10 +1565,10 @@ try {
   // Nothing there: the hint says where CD images come from.
   for (const im of (await boardState()).images.filter((x) => x.dir === "cdrom")) await json("DELETE", `/api/images/${im.id}`);
   await json("DELETE", "/api/folders/cdrom/GAMES");
-  await expect(page.getByTestId("no-images").getByText("No CD images. Put .ISO files in CDROM on the SD card, or upload them here."), "empty CD-ROM list: says where CD images come from");
+  await expect(page.getByTestId("no-images").getByText("No CD images. Put .ISO or .BIN files in CDROM on the SD card, or upload them here (a .cue is not needed)."), "empty CD-ROM list: says where CD images come from");
   await page.goto(BASE + "/#/drives");
   await cdDrive().getByRole("button", { name: "Insert…" }).click();
-  await expect(dialog().getByText(/No free CD image\. Put \.ISO files in CDROM on the SD card/), "empty CD picker: the same hint");
+  await expect(dialog().getByText(/No free CD image\. Put \.ISO or \.BIN files in CDROM on the SD card/), "empty CD picker: the same hint");
   await page.keyboard.press("Escape");
   await mock("reset=1");
 

@@ -6,7 +6,7 @@
  *   dm state                    drives, images, job, network
  *   dm fd a|b <path>|-          floppy in or out
  *   dm hd c|d <path>|-          hard disk in or out (resets the PC)
- *   dm cd <path>|-              disc in the CD-ROM drive, or out (/sdcard/CDROM/X.ISO)
+ *   dm cd <path>|-              disc in the CD-ROM drive, or out (/sdcard/CDROM/X.ISO, X.BIN)
  *   dm reset | dm defaults
  *   dm create NAME.IMG <MB> empty|freedos    (any size from 32 to 32768)
  *   dm format erase [exfat|fat32]            (an unreadable card only)

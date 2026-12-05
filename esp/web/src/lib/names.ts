@@ -44,21 +44,25 @@ export function folderNameError(name: string): string | null {
   return nameError(name);
 }
 
-/** How image names end: ".ISO" under cdrom (CD images), ".IMG" under floppy and hdd. */
-export type ImageExt = ".IMG" | ".ISO";
-/** top: the top folder, or any folder or image id ("cdrom", "cdrom/GAMES", "hdd/A.IMG"). */
-export const imageExt = (top: string): ImageExt => (top.split("/")[0] === "cdrom" ? ".ISO" : ".IMG");
+/** How image names end: ".ISO" or ".BIN" under cdrom (CD images; .BIN is meant for a raw
+ *  dump), ".IMG" under floppy and hdd. */
+export type ImageExt = ".IMG" | ".ISO" | ".BIN";
+/** The ending for a folder's or an image's id ("cdrom", "cdrom/GAMES", "hdd/A.IMG"): the
+ *  one a CD image has, .ISO where there is none yet. */
+export const imageExt = (id: string): ImageExt =>
+  id.split("/")[0] !== "cdrom" ? ".IMG" : id.endsWith(".BIN") ? ".BIN" : ".ISO";
 
 /** Adds the extension when the name has none: the board lists only *.IMG (under cdrom:
- *  *.ISO) as images. */
+ *  *.ISO and *.BIN) as images. */
 export function asImageName(name: string, ext: ImageExt = ".IMG"): string {
   return name && !name.includes(".") ? `${name}${ext}` : name;
 }
 
-/** Null when `name` can be an image's name (8.3 ending in .IMG, or .ISO for a CD image),
- *  else what is wrong with it. */
+/** Null when `name` can be an image's name (8.3 ending in .IMG; for a CD image, `ext`
+ *  .ISO or .BIN, in either of the two), else what is wrong with it. */
 export function imageNameError(name: string, ext: ImageExt = ".IMG"): string | null {
-  return nameError(name) ?? (name.endsWith(ext) ? null : ext === ".ISO" ? "CD image names end in .ISO" : "Image names end in .IMG");
+  if (ext === ".IMG") return nameError(name) ?? (name.endsWith(".IMG") ? null : "Image names end in .IMG");
+  return nameError(name) ?? (name.endsWith(".ISO") || name.endsWith(".BIN") ? null : "CD image names end in .ISO or .BIN");
 }
 
 /** Upper-case 8.3 image name proposed for a file called `original`: its base name and

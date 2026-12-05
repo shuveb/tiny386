@@ -51,7 +51,7 @@ function PickerDialog({
         {choices.length === 0 ? (
           <p className="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
             No free {KIND_WORD[kind]} image.{" "}
-            {kind === "cd" ? "Put .ISO files in CDROM on the SD card, or upload them on the" : "Upload or create one on the"}{" "}
+            {kind === "cd" ? "Put .ISO or .BIN files in CDROM on the SD card, or upload them on the" : "Upload or create one on the"}{" "}
             <a href={kind === "cd" ? "#/images/cdrom" : "#/images"} className="text-primary underline">
               Images
             </a>{" "}

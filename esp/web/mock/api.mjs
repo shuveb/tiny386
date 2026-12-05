@@ -7,7 +7,8 @@
 //                &partfail=<n>&fixed=<drive letter>&reset=1
 // It answers with the current mock settings.
 //
-// Images have a size and a file tree but no content: an upload is counted, hashed
+// Images have a size and a file tree but no content (of a CD image only `raw` is kept:
+// whether it began with a raw sector's sync bytes): an upload is counted, hashed
 // (SHA-256 of the bytes in the order they came, in `last` of the settings) and thrown
 // away, so an image of many GB costs no memory.
 
@@ -184,6 +185,8 @@ function reset() {
   add(image("cdrom", "FD14LIVE.ISO", "cd", 201728 * 2048, null));
   add(image("cdrom", "DRIVERS.ISO", "cd", 9216 * 2048, null));
   add(image("cdrom/GAMES", "QUAKE.ISO", "cd", 298496 * 2048, null));
+  // a raw dump (2352-byte sectors), as the .bin of a BIN/CUE is
+  add({ ...image("cdrom", "WOLF3D.BIN", "cd", 9000 * 2352, null), raw: true });
 
   S = {
     images,
@@ -230,6 +233,13 @@ const SD_DIR = { floppy: "FLOPPY", hdd: "HDD", cdrom: "CDROM" };
 /** What the board takes as a CD image upload: whole 2048-byte sectors, 17 at least. */
 const CD_SECTOR = 2048;
 const CD_MIN = 17 * CD_SECTOR;
+/** ... or, a raw dump, whole 2352-byte sectors, 17 at least. */
+const RAW_SECTOR = 2352;
+const RAW_MIN = 17 * RAW_SECTOR;
+const cdSizeOk = (size) =>
+  (size % CD_SECTOR === 0 && size >= CD_MIN) || (size % RAW_SECTOR === 0 && size >= RAW_MIN);
+/** How a raw sector starts. */
+const RAW_SYNC = Buffer.from([0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0]);
 const NO_CD_FS = "CD images cannot be looked into";
 /** What the board takes as a hard disk image upload (web.c, image_put). */
 const HD_MIN = 4 * 1008 * 512;
@@ -269,9 +279,10 @@ function folderIdError(id) {
 /** The images in a folder, however deep. */
 const imagesIn = (id) => [...S.images.values()].filter((im) => im.id.startsWith(id + "/"));
 const IMAGE_NAME_ERROR = "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
-const CD_NAME_ERROR = "CD image names are upper-case 8.3 and end in .ISO (like GAMES.ISO)";
-/** top: the top folder the image is (or would be) under: *.ISO under cdrom, *.IMG elsewhere. */
-const imageNameOk = (name, top = "hdd") => NAME_RE.test(name) && name.endsWith(top === "cdrom" ? ".ISO" : ".IMG");
+const CD_NAME_ERROR = "CD image names are upper-case 8.3 and end in .ISO or .BIN (like GAMES.ISO)";
+/** top: the top folder the image is (or would be) under: *.ISO and *.BIN under cdrom, *.IMG elsewhere. */
+const imageNameOk = (name, top = "hdd") =>
+  NAME_RE.test(name) && (top === "cdrom" ? name.endsWith(".ISO") || name.endsWith(".BIN") : name.endsWith(".IMG"));
 const imageNameError = (top) => (top === "cdrom" ? CD_NAME_ERROR : IMAGE_NAME_ERROR);
 /** Built-in images are found whatever the case; names on the card are upper-case only. */
 const imageKey = (id) => (id.startsWith("builtin/") ? id.toUpperCase().replace(/^BUILTIN/, "builtin") : id);
@@ -336,8 +347,10 @@ const ok = (res, status = 200) => send(res, status, { ok: true });
 function consume(req, keep = 0, hash = null) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let head = Buffer.alloc(0); // the first bytes, for the look at a CD image's start
     const chunks = [];
     req.on("data", (c) => {
+      if (head.length < RAW_SYNC.length) head = Buffer.concat([head, c.subarray(0, RAW_SYNC.length - head.length)]);
       size += c.length;
       hash?.update(c);
       if (size <= keep) chunks.push(c);
@@ -346,7 +359,7 @@ function consume(req, keep = 0, hash = null) {
         setTimeout(() => req.resume(), 25);
       }
     });
-    req.on("end", () => resolve({ size, data: size <= keep ? Buffer.concat(chunks) : null }));
+    req.on("end", () => resolve({ size, head, data: size <= keep ? Buffer.concat(chunks) : null }));
     req.on("error", reject);
     req.on("aborted", () => reject(new Error("aborted")));
   });
@@ -438,7 +451,8 @@ async function drivePut(req, res, letter) {
   } else {
     const im = S.images.get(imageKey(String(body.image)));
     if (!im || !visible(im)) return fail(res, 404, `No image ${body.image}`);
-    if (im.kind !== kind)
+    // (a CD image the size of a raw dump only, that does not begin as one: the drive cannot read it)
+    if (im.kind !== kind || (kind === "cd" && im.size % CD_SECTOR !== 0 && !im.raw))
       return fail(res, 400, `${im.name} is not a ${KIND_WORD[kind]} image`);
     if (im.busy > 0) return fail(res, 409, `${im.name} is busy`);
     const used = inUse(im.id);
@@ -524,7 +538,7 @@ async function imagePut(req, res, id, query) {
     return failBody(req, res, 400, `${size} bytes is not a standard floppy size`);
   if (d === "hdd" && (size < HD_MIN || size % 512))
     return failBody(req, res, 400, "Not the size of a hard disk image");
-  if (d === "cdrom" && (size < CD_MIN || size % CD_SECTOR))
+  if (d === "cdrom" && !cdSizeOk(size))
     return failBody(req, res, 400, "Not the size of a CD image");
   const sizeErr = sizeError(size);
   if (sizeErr) return failBody(req, res, ...sizeErr);
@@ -564,6 +578,7 @@ async function imagePut(req, res, id, query) {
   S.receiving = null;
   if (!got) return;
   if (got.size !== bodySize) return fail(res, 400, "Upload was cut short");
+  if (offset === 0) up.raw = size % RAW_SECTOR === 0 && got.head.equals(RAW_SYNC);
   up.parts++;
   if (S.partFail === up.parts) return fail(res, 500, "Read or write error");
   up.received += bodySize;
@@ -572,7 +587,7 @@ async function imagePut(req, res, id, query) {
     return send(res, 200, { ok: true, received: up.received });
   }
   if (!folderExists(folder)) return fail(res, 500, "Read or write error"); // deleted meanwhile
-  S.images.set(id, d === "cdrom" ? image(folder, name, "cd", size, null) : image(folder, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
+  S.images.set(id, d === "cdrom" ? { ...image(folder, name, "cd", size, null), raw: up.raw } : image(folder, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
   S.last = { id, size, sha256: up.hash.digest("hex") };
   send(res, 200, { ok: true });
 }

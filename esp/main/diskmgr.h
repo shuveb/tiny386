@@ -120,7 +120,8 @@ const char *diskmgr_drive_label(int drive);    /* "A:" ... "D:", "CD-ROM" */
 int diskmgr_path_kind(const char *path);
 const char *diskmgr_kind_ext(int kind);        /* ".IMG", for DM_CD ".ISO" */
 const char *diskmgr_kind_dir(int kind);        /* DM_DIR_FLOPPY, ... */
-/* the size of a CD image: whole 2048-byte sectors, 17 of them at least */
+/* the size of a CD image: whole 2048-byte sectors, or whole raw ones of
+   2352 bytes (a BIN dump), 17 of them at least */
 int diskmgr_cd_size(int64_t size);
 int diskmgr_reset(void);
 int diskmgr_defaults(void);
@@ -174,7 +175,8 @@ int diskmgr_is_builtin(const char *path);
 int diskmgr_name_ok(const char *name);
 /* "GAMES.IMG": the same, ending in .IMG (only those are listed) */
 int diskmgr_image_name_ok(const char *name);
-/* the same for an image of that kind: "GAMES.IMG", for DM_CD "GAMES.ISO" */
+/* the same for an image of that kind: "GAMES.IMG", for DM_CD "GAMES.ISO"
+   or "GAMES.BIN" (how a disc is read goes by its content, not its name) */
 int diskmgr_kind_name_ok(const char *name, int kind);
 /* "GAMES": the same, without a dot (a folder on the card) */
 int diskmgr_folder_name_ok(const char *name);

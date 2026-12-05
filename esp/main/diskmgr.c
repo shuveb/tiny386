@@ -97,7 +97,8 @@ const char *diskmgr_kind_dir(int kind)
 
 int diskmgr_cd_size(int64_t size)
 {
-	return size >= 17 * 2048 && size % 2048 == 0;
+	return (size >= 17 * 2048 && size % 2048 == 0) ||
+	       (size >= 17 * 2352 && size % 2352 == 0);
 }
 
 const char *diskmgr_strerror(int err)
@@ -113,7 +114,7 @@ const char *diskmgr_strerror(int err)
 	case DM_ERR_FIXED: return "This drive is set in tiny386.ini and cannot be changed here";
 	case DM_ERR_NAME:
 		return "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG), "
-		       "CD images in .ISO";
+		       "CD images in .ISO or .BIN";
 	case DM_ERR_EXISTS: return "The name is already taken";
 	case DM_ERR_NOSPACE: return "Not enough space on the SD card";
 	case DM_ERR_NOSD:
@@ -218,7 +219,9 @@ int diskmgr_name_ok(const char *name)
 int diskmgr_kind_name_ok(const char *name, int kind)
 {
 	size_t n = strlen(name);
-	return diskmgr_name_ok(name) && n > 4 && strcmp(name + n - 4, diskmgr_kind_ext(kind)) == 0;
+	return diskmgr_name_ok(name) && n > 4 &&
+	       (strcmp(name + n - 4, diskmgr_kind_ext(kind)) == 0 ||
+		(kind == DM_CD && strcmp(name + n - 4, ".BIN") == 0));
 }
 
 int diskmgr_image_name_ok(const char *name)
@@ -628,7 +631,8 @@ static int is_image_name(const char *name, int kind)
 {
 	size_t len = strlen(name);
 	return len >= 5 && len < DM_NAME_MAX &&
-	       strcasecmp(name + len - 4, diskmgr_kind_ext(kind)) == 0;
+	       (strcasecmp(name + len - 4, diskmgr_kind_ext(kind)) == 0 ||
+		(kind == DM_CD && strcasecmp(name + len - 4, ".BIN") == 0));
 }
 
 /* A folder the manager shows: its name, in upper case, in out; else 0 (a
@@ -978,7 +982,8 @@ int diskmgr_move(const char *from_id, const char *to_id)
 	size_t n = strlen(from_id);
 	/* (folders have no dot in their names) */
 	int image = n > 4 && (strcasecmp(from_id + n - 4, ".IMG") == 0 ||
-			      strcasecmp(from_id + n - 4, ".ISO") == 0);
+			      strcasecmp(from_id + n - 4, ".ISO") == 0 ||
+			      strcasecmp(from_id + n - 4, ".BIN") == 0);
 	int64_t size;
 	if (strncmp(from_id, "builtin", 7) == 0 || strncmp(to_id, "builtin", 7) == 0)
 		return DM_ERR_READONLY;
@@ -1106,6 +1111,29 @@ void diskmgr_init(void)
 		 diskmgr_fs_name(diskmgr_sd_fs()));
 }
 
+/* A file of that size can be a disc: a plain image (whole 2048-byte sectors:
+   what is in it is not looked at), or a dump of raw 2352-byte sectors, which
+   begins with a sector's sync pattern (../../ide.c reads it by that). */
+static int cd_file_ok(const char *path, int64_t size)
+{
+	static const uint8_t sync[12] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff,
+					  0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+	uint8_t *head;
+	int ok;
+	if (!diskmgr_cd_size(size))
+		return 0;
+	if (size % 2048 == 0)
+		return 1;
+	/* (not on the stack: the card is not read into a task's stack) */
+	head = heap_caps_malloc(512, MALLOC_CAP_SPIRAM);
+	imgio_t *f = head ? imgio_open(path, IMGIO_READ) : NULL;
+	ok = f && imgio_read(f, 0, head, 12) == 12 && memcmp(head, sync, 12) == 0;
+	if (f)
+		imgio_close(f);
+	free(head);
+	return ok;
+}
+
 static int usable(int drive, const char *path)
 {
 	int64_t size;
@@ -1114,7 +1142,7 @@ static int usable(int drive, const char *path)
 	if (drive < DM_C)
 		return diskmgr_floppy_size(size);
 	if (drive == DM_CDROM)
-		return diskmgr_cd_size(size);
+		return cd_file_ok(path, size);
 	return size >= 512 * 1008 && size <= DM_IMAGE_MAX;
 }
 
@@ -1184,7 +1212,7 @@ static int check_attach(int drive, const char *path)
 	    !(drive == DM_CDROM && strcasecmp(path, dm_ini[drive]) == 0))
 		return DM_ERR_KIND;
 	if (drive < DM_C ? !diskmgr_floppy_size(size) :
-	    drive == DM_CDROM ? !diskmgr_cd_size(size) : size < 512 * 1008)
+	    drive == DM_CDROM ? !cd_file_ok(path, size) : size < 512 * 1008)
 		return DM_ERR_KIND;
 	if (size > DM_IMAGE_MAX)
 		return DM_ERR_TOOBIG;

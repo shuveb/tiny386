@@ -45,9 +45,11 @@ between two parts), `receiving` (the image a request is bringing right now) and 
 
 `floppy/NOFS.IMG` is an image without a file system (400 from `/api/fs`).
 The mock starts with the folders `hdd/WIN` (one image), `hdd/WIN/OLD` (empty),
-`floppy/BOOT` (one image) and `cdrom/GAMES` (one CD image, `QUAKE.ISO`), two CD images
-at the top of `cdrom` (`FD14LIVE.ISO`, `DRIVERS.ISO`) and an empty CD-ROM drive
-(drive `e`). CD images have no content in the mock, as nothing looks into them. `/mock/set?foreign=<folder id>` puts a file that is no image
+`floppy/BOOT` (one image) and `cdrom/GAMES` (one CD image, `QUAKE.ISO`), three CD images
+at the top of `cdrom` (`FD14LIVE.ISO`, `DRIVERS.ISO` and a raw dump, `WOLF3D.BIN`) and an empty CD-ROM drive
+(drive `e`). CD images have no content in the mock, as nothing looks into them; of an uploaded one
+it keeps whether it began with a raw sector's 12 sync bytes, which is what the CD-ROM
+drive asks of an image that has a raw dump's size only. `/mock/set?foreign=<folder id>` puts a file that is no image
 into a folder: it cannot be deleted then, as on the board.
 
 ## Build
