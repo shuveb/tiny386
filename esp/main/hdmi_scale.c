@@ -72,6 +72,16 @@ void hdmi_scale_fit(int view, int sw, int sh, int frame_w, int frame_h,
 	*dy = (frame_h - h) / 2;
 }
 
+void hdmi_scale_fit_beside(int view, int sw, int sh, int frame_w, int frame_h, int left,
+			   int *dx, int *dy, int *dw, int *dh)
+{
+	hdmi_scale_fit(view, sw, sh, frame_w, frame_h, dx, dy, dw, dh);
+	if (*dx >= left || left >= frame_w)
+		return;
+	hdmi_scale_fit(view, sw, sh, frame_w - left, frame_h, dx, dy, dw, dh);
+	*dx += left;
+}
+
 /* n_dst entries for n_src pixels, n_dst >= n_src */
 static void build_map(uint16_t *map, int n_dst, int n_src, int smooth)
 {

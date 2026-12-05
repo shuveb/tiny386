@@ -79,7 +79,7 @@ function image(folder, name, kind, size, root) {
 const SETTINGS = [
   {
     key: "scale", label: "Picture size", type: "choice", default: "1x",
-    help: "Actual size: one HDMI pixel for each dot the VGA puts out, small. Full height, 4:3: fills the height in the shape a PC monitor gives every mode. Largest, square pixels: as big as fits in the shape of the VGA's own dots (640x400 for a 320x200 mode); text fills the width. The picture is never pulled out of shape to fill the screen. Bigger pictures cost the PC some speed.",
+    help: "Actual size: one HDMI pixel for each dot the VGA puts out, small. Full height, 4:3: fills the height in the shape a PC monitor gives every mode. Largest, square pixels: as big as fits in the shape of the VGA's own dots (640x400 for a 320x200 mode); text is as wide as fits. The picture is never pulled out of shape to fill the screen. Bigger pictures cost the PC some speed.",
     choices: [
       { value: "1x", label: "Actual size" },
       { value: "4:3", label: "Full height, 4:3" },
@@ -102,6 +102,14 @@ const SETTINGS = [
     key: "volume", label: "Volume", type: "number", default: 80, min: 0, max: 100, step: 5, unit: "%", zero: "Off",
     help: "Of the headphone socket: Sound Blaster, AdLib and the PC speaker together. 0 is silence.",
   },
+  {
+    key: "panel", label: "Drive panel", type: "choice", default: "on",
+    help: "The strip left of the picture: which image is in each drive, with a green light for reads and a red one for writes. Off: the bar is plain black. With it on, the widest pictures of Largest, square pixels (text, and 640x350 graphics) are a little smaller, to leave it room.",
+    choices: [
+      { value: "off", label: "Off" },
+      { value: "on", label: "On" },
+    ],
+  },
 ];
 const SETTINGS_NOT_STORED = "Changed, but it could not be stored: it is gone at the next start";
 
@@ -111,8 +119,10 @@ function pictureText() {
   let dw = w, dh = h;
   if (S.settings.scale === "4:3") [dw, dh] = [960, 720];
   else if (S.settings.scale === "square") {
-    if (720 * w <= 1280 * h) [dw, dh] = [Math.floor((720 * w) / h) & ~3, 720];
-    else [dw, dh] = [1280, Math.floor((1280 * h) / w)];
+    // (hdmi_scale_fit_beside(): the drive panel keeps 120 columns on the left)
+    const fit = (fw) => (720 * w <= fw * h ? [Math.floor((720 * w) / h) & ~3, 720] : [fw, Math.floor((fw * h) / w)]);
+    [dw, dh] = fit(1280);
+    if (S.settings.panel === "on" && (((1280 - dw) / 2) & ~3) < 120) [dw, dh] = fit(1160);
   }
   return `${w}x${h} shown ${dw}x${dh}`;
 }

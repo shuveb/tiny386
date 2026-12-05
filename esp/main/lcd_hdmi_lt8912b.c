@@ -14,6 +14,11 @@
  * up to the frame's height, or to its width where that stops it first
  * (hdmi_scale.c).  The shape is never changed to fill the frame.
  *
+ * The black bar left of the picture holds the drive panel (drivepanel.c:
+ * what is in each drive, and lights for reads and writes), unless the user
+ * turned it off; a scaled picture that would leave it no room is moved
+ * right, and made a little smaller if it then does not fit.
+ *
  * Things found on the board (IDF 6.0.3):
  *  - The frame buffer has to be RGB888.  Letting the DSI bridge convert
  *    RGB565 to RGB888 (in_color_format != out_color_format) gives no
@@ -47,6 +52,10 @@
 #include "common.h"
 #include "hdmi_scale.h"
 #include "settings.h"   /* lcd_view_set(), lcd_view_describe() */
+#include "drivepanel.h"
+#ifdef USE_DISKMGR
+#include "diskmgr.h"
+#endif
 #include "../../pc.h"
 
 /* HDMI mode: 1280x720@60Hz, 80MHz pixel clock (validated by Olimex) */
@@ -208,11 +217,19 @@ static bool scaled;             /* lcd_draw_lines() goes through scale */
    and the picture is unscaled instead: it is not tried again and again) */
 static int laid_view = HDMI_VIEW_1X, laid_smooth = 1;
 static int laid_sx, laid_sy, laid_sw = LCD_WIDTH, laid_sh = LCD_HEIGHT;
+/* where a scaled picture was asked to go (0 in the 1x view): compared, so
+   that the drive panel turned on or off lays the picture out again */
+static int laid_dx, laid_dy, laid_dw, laid_dh;
+/* the drive panel is wanted (lcd_panel_set()); it is drawn by the task
+   that draws (lcd_panel_poll()) */
+static volatile int panel_want = 1;
+static dpanel_t drive_panel;
 /* the part of the buffer the video mode fills */
 static int pic_x, pic_y, pic_w = LCD_WIDTH, pic_h = LCD_HEIGHT;
 /* a part of the buffer that has to be on show (the menu's window), if any */
 static int hold_x, hold_y, hold_w, hold_h;
 static void hdmi_flush(int y, int h);
+extern const uint8_t vgafont16[256 * 16];
 
 void lcd_view_set(int view, int smooth)
 {
@@ -221,6 +238,11 @@ void lcd_view_set(int view, int smooth)
 	if (view >= 0 && view < HDMI_VIEW_N)
 		view_want = view;
 	filter_want = smooth != 0;
+}
+
+void lcd_panel_set(int on)
+{
+	panel_want = on != 0;
 }
 
 void lcd_view_hold(int x, int y, int w, int h)
@@ -274,14 +296,19 @@ int lcd_view_sync(void)
 		sh = LCD_HEIGHT;
 		smooth = laid_smooth;
 	}
+	/* a scaled picture leaves the drive panel its strip on the left when
+	   that is on (only the square view's wide pictures have to give way) */
+	int dx = 0, dy = 0, dw = 0, dh = 0;
+	if (view != HDMI_VIEW_1X)
+		hdmi_scale_fit_beside(view, sw, sh, HDMI_H_RES, HDMI_V_RES,
+				      panel_want ? DPANEL_W : 0, &dx, &dy, &dw, &dh);
 	if (view == laid_view && smooth == laid_smooth &&
-	    sx == laid_sx && sy == laid_sy && sw == laid_sw && sh == laid_sh)
+	    sx == laid_sx && sy == laid_sy && sw == laid_sw && sh == laid_sh &&
+	    dx == laid_dx && dy == laid_dy && dw == laid_dw && dh == laid_dh)
 		return 0;
 	bool was_scaled = scaled;
 	scaled = false;
 	if (view != HDMI_VIEW_1X) {
-		int dx, dy, dw, dh;
-		hdmi_scale_fit(view, sw, sh, HDMI_H_RES, HDMI_V_RES, &dx, &dy, &dw, &dh);
 		scaled = hdmi_scale_setup(&scale, sx, sy, sw, sh, dx, dy, dw, dh, smooth) == 0;
 		if (!scaled)
 			ESP_LOGW(TAG, "a picture of %dx%d cannot be scaled to %dx%d: shown 1:1",
@@ -290,11 +317,144 @@ int lcd_view_sync(void)
 	laid_view = view;
 	laid_smooth = smooth;
 	laid_sx = sx; laid_sy = sy; laid_sw = sw; laid_sh = sh;
+	laid_dx = dx; laid_dy = dy; laid_dw = dw; laid_dh = dh;
 	if (!was_scaled && !scaled)
 		return 0;       /* a pixel for a pixel before and after */
 	hdmi_clear();
+	dpanel_forget(&drive_panel);  /* (lcd_panel_poll() draws it again) */
 	return 1;
 }
+
+/*
+ * The drive panel (drivepanel.c) in the bar left of the picture.
+ *
+ * ide.c and misc.c count every read and write of a drive's image here
+ * (DISK_ACTIVITY_HOOK, on the emulator's task: no more than this addition);
+ * the panel's lights follow the counts.  Unit 0 to 4 are the disk
+ * manager's drives A: to D: and the CD-ROM, in its order.
+ */
+#define DISK_UNITS 6
+static volatile uint32_t disk_count[2][DISK_UNITS];
+/* a unit that is none was named (+ 1): said once by lcd_panel_poll(), as
+   there is no logging from the emulator's task in the middle of a transfer */
+static volatile int disk_unit_bad;
+
+void disk_activity(int unit, int write)
+{
+	if ((unsigned) unit < DISK_UNITS)
+		disk_count[write != 0][unit]++;
+	else
+		disk_unit_bad = unit + 1;
+}
+
+#ifdef USE_DISKMGR
+_Static_assert(DM_NDRIVES <= DISK_UNITS && DM_NDRIVES <= DPANEL_MAX_DRIVES &&
+	       DM_A == 0 && DM_C == 2 && DM_CDROM == 4,
+	       "the units of DISK_ACTIVITY_HOOK are the disk manager's drives");
+/* (the unscaled picture's bar has to take the strip) */
+_Static_assert(DPANEL_W <= HDMI_X_OFF && DPANEL_W < HDMI_H_RES, "no room for the drive panel");
+
+static void panel_flush(int y, int h)
+{
+	/* (a few lines at a time: see hdmi_clear()) */
+	for (; h > 0; y += 16, h -= 16)
+		hdmi_flush(y, h < 16 ? h : 16);
+}
+
+#define PANEL_NAMES_MS 500      /* how often the drives' images are asked for */
+
+/* Draws what changed of the panel.  Only for the task that draws: the
+   display task after each refresh, the menu while it keeps that out (when
+   it draws, and while it waits for a key). */
+void lcd_panel_poll(void)
+{
+	static dpanel_state_t st;
+	static dpanel_led_t led[2][DM_NDRIVES];
+	static uint8_t unit[DM_NDRIVES];        /* st.d[i] is this drive */
+	static uint32_t names_at;
+	static bool names_valid, warned_unit, warned_fit;
+	static int no_room;
+	if (!hdmi_fb)
+		return;
+	if (disk_unit_bad && !warned_unit) {
+		warned_unit = true;
+		ESP_LOGW(TAG, "drive panel: disk activity of unit %d, which is none: not shown",
+			 disk_unit_bad - 1);
+	}
+	uint32_t now = (uint32_t) (esp_timer_get_time() / 1000);
+	/* the bar left of the picture, and the strip in its middle */
+	int bar = scaled ? scale.dx : HDMI_X_OFF;
+	if (!panel_want || bar < DPANEL_W) {
+		/* (lcd_view_sync() leaves the strip its room; for one call the
+		   bar may still be the one from before the panel was turned on) */
+		if (panel_want && ++no_room == 3)
+			ESP_LOGW(TAG, "drive panel: the bar beside the picture is %d columns, under %d: not shown",
+				 bar, DPANEL_W);
+		dpanel_update(&drive_panel, 0, NULL, panel_flush);
+		names_valid = false;
+		return;
+	}
+	no_room = 0;
+	if (!names_valid) {
+		/* shown again: what the drives did meanwhile is not news */
+		for (int k = 0; k < 2; k++) {
+			for (int i = 0; i < DM_NDRIVES; i++) {
+				led[k][i].seen = disk_count[k][i];
+				led[k][i].lit = 0;
+			}
+		}
+	}
+	if (!names_valid || now - names_at >= PANEL_NAMES_MS) {
+		/* Floppy and CD drives are always there, a hard disk only
+		   with an image.  A drive the ini file fixed is drawn as what
+		   it is: a CD drive as C: or D: (cda, cdb) as a CD, a hard
+		   disk in the CD-ROM drive's place (hdc) as a hard disk, "HD".
+		   A fourth IDE drive (hdd) is not the disk manager's and is
+		   not shown.  (The lock this takes is the emulator's for as
+		   long as it opens an image, no longer.) */
+		char path[DM_PATH_MAX];
+		st.n = 0;
+		for (int i = 0; i < DM_NDRIVES; i++) {
+			int kind = diskmgr_drive_media(i);
+			diskmgr_drive_path(i, path);
+			if (kind == DM_HD && !path[0])
+				continue;
+			dpanel_drive_t *d = &st.d[st.n];
+			memset(d, 0, sizeof(*d));
+			d->kind = kind == DM_FLOPPY ? DPANEL_FLOPPY : kind == DM_CD ? DPANEL_CD : DPANEL_HD;
+			d->loaded = path[0] != 0;
+			if (i == DM_CDROM)
+				strcpy(d->label, kind == DM_CD ? "CD" : "HD");
+			else
+				strlcpy(d->label, diskmgr_drive_label(i), sizeof(d->label));
+			dpanel_name(path, d->name);
+			unit[st.n++] = (uint8_t) i;
+		}
+		names_at = now;
+		names_valid = true;
+	}
+	/* (every drive's lights are followed, also a hard disk's that is not
+	   shown now: it does not light up for old news when it is) */
+	uint8_t lit[2][DM_NDRIVES];
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < DM_NDRIVES; i++)
+			lit[k][i] = (uint8_t) dpanel_led(&led[k][i], disk_count[k][i], now);
+	for (int i = 0; i < st.n; i++) {
+		st.d[i].rd = lit[0][unit[i]];
+		st.d[i].wr = lit[1][unit[i]];
+	}
+	int x = ((bar - DPANEL_W) / 2) & ~3;
+	if (dpanel_update(&drive_panel, x, &st, panel_flush) < 0 && !warned_fit) {
+		warned_fit = true;
+		ESP_LOGW(TAG, "drive panel: %d drives at column %d do not fit in the frame: not shown",
+			 st.n, x);
+	}
+}
+#else
+void lcd_panel_poll(void)
+{
+}
+#endif
 
 /* vga.c (VGA_PICTURE_HOOK), on the display task: the video mode's picture
    is this part of the buffer.  vga.c draws all of it after a change. */
@@ -626,6 +786,7 @@ void vga_task(void *arg)
 	}
 
 	hdmi_watch_start(panel);
+	dpanel_init(&drive_panel, fb, HDMI_H_RES, HDMI_V_RES, vgafont16);
 	hdmi_fb = fb;
 	hdmi_clear();
 	globals.panel = panel;
@@ -652,6 +813,7 @@ void vga_task(void *arg)
 		int64_t t0 = esp_timer_get_time();
 		pc_vga_step(globals.pc);
 		hdmi_stat_step_us += esp_timer_get_time() - t0;
+		lcd_panel_poll();
 #ifdef USE_DISKMGR
 		overlay_vga_unlock();
 #endif

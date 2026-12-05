@@ -296,7 +296,10 @@ without a reset of the PC, and is stored on the board.
      "value": 10, "default": 10, "min": 5, "max": 30, "step": 5, "unit": "per second",
      "zero": null},
     {"key": "volume", "label": "Volume", "help": "...", "type": "number",
-     "value": 80, "default": 80, "min": 0, "max": 100, "step": 5, "unit": "%", "zero": "Off"}
+     "value": 80, "default": 80, "min": 0, "max": 100, "step": 5, "unit": "%", "zero": "Off"},
+    {"key": "panel", "label": "Drive panel", "help": "...", "type": "choice",
+     "value": "on", "default": "on",
+     "choices": [{"value": "off", "label": "Off"}, {"value": "on", "label": "On"}]}
   ],
   "picture": "640x400 shown 960x720"
 }
@@ -312,12 +315,17 @@ without a reset of the PC, and is stored on the board.
   full height of the 1280x720 frame, 960x720, the shape a PC monitor gives every video
   mode; `square` scales it up as far as it goes with the shape of the picture as the
   VGA puts it out (640x400 becomes 1152x720, and so does a 320x200 mode, which the
-  VGA puts out as 640x400; text of 720x400 becomes 1280x711). **No value
+  VGA puts out as 640x400; text of 720x400 becomes 1280x711, or 1160x644 with the
+  drive panel on, which keeps 120 columns on the left). **No value
   fills the frame by changing the picture's shape.** `filter` is how the scaled
   picture is made: `smooth` (each pixel on HDMI is the mean of what it covers) or
   `sharp` (nearest pixel).
 - `gfx_fps`: how often a second a graphics mode's video memory is looked at for
   changes. `volume`: 0 is silence.
+- `panel`: the drive panel on HDMI, a strip in the black bar left of the picture
+  with a drawing, the letter and the image's name for each drive and lights for reads
+  (green) and writes (red; the CD drive, labelled CD, has only the first). `off`: the
+  bar is black.
 - `picture`: the size of the PC's picture right now (its video mode) and the size it
   is shown at on HDMI. After a change of `scale` it follows within a tenth of a
   second or so, not in the answer to that request (up to a second while the board's

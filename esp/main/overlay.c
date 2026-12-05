@@ -38,9 +38,13 @@ void lcd_draw_lines(const void *fb, int x, int y, int w, int h);
    taken up here, the display task being kept out while the menu is open */
 void lcd_view_hold(int x, int y, int w, int h);
 int lcd_view_sync(void);
+/* the drive panel beside the picture: drawn from here while the menu is
+   open (an image put in a drive, the panel turned off or on) */
+void lcd_panel_poll(void);
 #else
 #define lcd_view_hold(x, y, w, h) ((void) 0)
 #define lcd_view_sync() 0
+#define lcd_panel_poll() ((void) 0)
 #endif
 extern const uint8_t vgafont16[256 * 16];
 
@@ -174,6 +178,9 @@ static int getkey(int timeout_ms)
 	for (;;) {
 		uint16_t ev;
 		diskmgr_serve();
+		/* (a light that was on goes out, an image changed from the web
+		   page shows: nothing else draws the panel while the menu is open) */
+		lcd_panel_poll();
 		if (xQueueReceive(ov_keys, &ev, pdMS_TO_TICKS(30)) == pdTRUE) {
 			int code = ev & 0xff;
 			if (code == K_LSHIFT || code == K_RSHIFT)
@@ -299,6 +306,7 @@ static void show(void)
 	else
 		lcd_draw_lines(ov_fb, WIN_X, WIN_Y, WIN_W, WIN_H);
 	ov_push_all = 0;
+	lcd_panel_poll();
 }
 
 static void fmt_size(int64_t size, char *out, size_t n)
@@ -746,8 +754,8 @@ static void format_dialog(void)
 /* The settings: each is in force as soon as it is changed, so that the
    picture's size can be judged behind the menu; they are stored on the way
    out. */
-/* (the help lies between the list and the "Now:" line) */
-_Static_assert(8 + SET_COUNT + SET_HELP_LINES <= ROWS - 3, "no room for the settings' help");
+/* (the help lies between the rule under the list and the "Now:" line) */
+_Static_assert(7 + SET_COUNT + SET_HELP_LINES <= ROWS - 3, "no room for the settings' help");
 
 /* what settings_set(), settings_save() or settings_defaults() said, if it
    was not SET_OK */
@@ -780,13 +788,13 @@ static void settings_dialog(void)
 		if (sel < SET_COUNT) {
 			/* the help, a line at a time */
 			const char *p = settings_info(sel)->help;
-			for (int row = 8 + SET_COUNT; *p && row < ROWS - 3; row++) {
+			for (int row = 7 + SET_COUNT; *p && row < ROWS - 3; row++) {
 				int n = (int) strcspn(p, "\n");
 				putf(row, 3, C_DIM, "%.*s", n, p);
 				p += n + (p[n] == '\n');
 			}
 		} else if (sel == I_DEFAULTS) {
-			put(8 + SET_COUNT, 3, C_DIM, "Every setting as it was when the board was new.");
+			put(7 + SET_COUNT, 3, C_DIM, "Every setting as it was when the board was new.");
 		}
 #ifdef USE_LCD_HDMI_LT8912B
 		/* (the view just chosen is taken up first, so that the line

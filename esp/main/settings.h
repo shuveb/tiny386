@@ -20,6 +20,7 @@ enum {
 	SET_FILTER,     /* 0 sharp, 1 smooth */
 	SET_GFX_FPS,    /* looks at a graphics picture a second */
 	SET_VOLUME,     /* 0 (off) .. 100 */
+	SET_PANEL,      /* the drive panel beside the picture: 0 off, 1 on */
 	SET_COUNT
 };
 
@@ -80,6 +81,8 @@ const char *settings_strerror(int err);
 
 /* lcd_hdmi_lt8912b.c */
 void lcd_view_set(int view, int smooth);
+/* the drive panel in the bar left of the picture */
+void lcd_panel_set(int on);
 /* "640x400 shown 960x720" */
 void lcd_view_describe(char *out, size_t size);
 /* i2s.c: 0 (silent) .. 100; 0, or -1 when the codec did not take it */

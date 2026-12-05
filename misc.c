@@ -575,6 +575,11 @@ void emulink_data_write(void *s, uint32_t val)
 	exec_cmd(e);
 }
 
+#ifdef DISK_ACTIVITY_HOOK
+/* the display is told of every read and write of a floppy image */
+void DISK_ACTIVITY_HOOK(int unit, int write);
+#endif
+
 int emulink_data_write_string(void *s, uint8_t *buf, int size, int count)
 {
 	EMULINK *e = s;
@@ -586,6 +591,9 @@ int emulink_data_write_string(void *s, uint8_t *buf, int size, int count)
 			int len = size * count;
 			if (len > e->dataleft)
 				break;
+#ifdef DISK_ACTIVITY_HOOK
+			DISK_ACTIVITY_HOOK(e->args[0], 1);
+#endif
 			int ret = fwrite(buf, 1, len, e->fdd[e->args[0]]);
 			if (ret != len)
 				break;
@@ -615,6 +623,9 @@ int emulink_data_read_string(void *s, uint8_t *buf, int size, int count)
 			int len = size * count;
 			if (len > e->dataleft)
 				break;
+#ifdef DISK_ACTIVITY_HOOK
+			DISK_ACTIVITY_HOOK(e->args[0], 0);
+#endif
 			int ret = fread(buf, 1, len, e->fdd[e->args[0]]);
 			if (ret != len)
 				break;

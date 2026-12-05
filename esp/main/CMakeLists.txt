@@ -59,6 +59,7 @@ ${JIT_SRC}
 "lcd_st7701.c"
 "lcd_hdmi_lt8912b.c"
 "hdmi_scale.c"
+"drivepanel.c"
 "lcd_elecrow7s3.c"
 "sdmmc_crc_wrap.c"
 "i2s.c"

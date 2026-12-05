@@ -106,6 +106,10 @@
 // see diskmgr.h.  The same three front ends change the settings (picture
 // size, volume ...: settings.h).
 #define USE_DISKMGR
+// ide.c and misc.c say when a drive's image is read or written: the lights
+// of the drive panel beside the picture (lcd_hdmi_lt8912b.c, drivepanel.c).
+// The unit: 0, 1 the floppy drives, 2 to 5 the IDE drives in their order.
+#define DISK_ACTIVITY_HOOK disk_activity
 // "dm ..." commands on the serial console, for test scripts (dmconsole.c).
 #define DISKMGR_CONSOLE
 

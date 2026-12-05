@@ -24,6 +24,8 @@ _Static_assert(sizeof(scale_values) / sizeof(scale_values[0]) == HDMI_VIEW_N + 1
 	       "scale_values has to follow HDMI_VIEW_...");
 static const char *const filter_values[] = { "sharp", "smooth", NULL };
 static const char *const filter_names[] = { "Sharp", "Smooth", NULL };
+static const char *const panel_values[] = { "off", "on", NULL };
+static const char *const panel_names[] = { "Off", "On", NULL };
 
 static const setting_info_t infos[SET_COUNT] = {
 	[SET_SCALE] = {
@@ -32,7 +34,7 @@ static const setting_info_t infos[SET_COUNT] = {
 			"out, small. Full height, 4:3: fills the height in the\n"
 			"shape a PC monitor gives every mode. Largest, square\n"
 			"pixels: as big as fits in the shape of the VGA's own\n"
-			"dots (640x400 for a 320x200 mode); text fills the width.\n"
+			"dots (640x400 for a 320x200 mode); text is as wide as fits.\n"
 			"The picture is never pulled out of shape to fill the\n"
 			"screen. Bigger pictures cost the PC some speed.",
 		.values = scale_values, .names = scale_names, .def = HDMI_VIEW_1X,
@@ -57,6 +59,15 @@ static const setting_info_t infos[SET_COUNT] = {
 		.help = "Of the headphone socket: Sound Blaster, AdLib and the\n"
 			"PC speaker together. 0 is silence.",
 		.min = 0, .max = 100, .step = 5, .unit = "%", .zero = "Off", .def = 80,
+	},
+	[SET_PANEL] = {
+		.key = "panel", .label = "Drive panel",
+		.help = "The strip left of the picture: which image is in each\n"
+			"drive, with a green light for reads and a red one for\n"
+			"writes. Off: the bar is plain black. With it on, the\n"
+			"widest pictures of Largest, square pixels (text, and\n"
+			"640x350 graphics) are a little smaller, to leave it room.",
+		.values = panel_values, .names = panel_names, .def = 1,
 	},
 };
 
@@ -112,6 +123,11 @@ static int apply(int id)
 	case SET_VOLUME:
 		if (i2s_set_volume(cur[SET_VOLUME]) != 0)
 			return SET_ERR_DEVICE;
+		break;
+	case SET_PANEL:
+#ifdef USE_LCD_HDMI_LT8912B
+		lcd_panel_set(cur[SET_PANEL]);
+#endif
 		break;
 	}
 	return SET_OK;
@@ -373,7 +389,7 @@ void settings_init(void)
 	char scale[40], filter[16];
 	settings_value_text(SET_SCALE, cur[SET_SCALE], scale, sizeof(scale));
 	settings_value_text(SET_FILTER, cur[SET_FILTER], filter, sizeof(filter));
-	ESP_LOGI(TAG, "scale %s, filter %s, graphics %d a second, volume %d", scale, filter,
-		 cur[SET_GFX_FPS], cur[SET_VOLUME]);
+	ESP_LOGI(TAG, "scale %s, filter %s, graphics %d a second, volume %d, drive panel %s", scale, filter,
+		 cur[SET_GFX_FPS], cur[SET_VOLUME], cur[SET_PANEL] ? "on" : "off");
 }
 #endif /* USE_DISKMGR */

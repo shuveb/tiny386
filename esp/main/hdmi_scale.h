@@ -48,6 +48,13 @@ void hdmi_scale_init(hdmi_scale_t *s, void *mem, int frame_w, int frame_h);
 void hdmi_scale_fit(int view, int sw, int sh, int frame_w, int frame_h,
 		    int *dx, int *dy, int *dw, int *dh);
 
+/* The same with the frame's first `left` columns (a multiple of four) kept
+   free, for the drive panel: where hdmi_scale_fit() puts the picture if
+   that leaves them free, else as big as fits in the rest of the frame, in
+   the middle of that. */
+void hdmi_scale_fit_beside(int view, int sw, int sh, int frame_w, int frame_h, int left,
+			   int *dx, int *dy, int *dw, int *dh);
+
 /* smooth: a destination pixel is the mean of what it covers of the picture
    (even widths, soft edges); else the one pixel in its middle (hard edges,
    uneven widths when the factor is not a whole number).

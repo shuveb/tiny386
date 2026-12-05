@@ -113,6 +113,10 @@ void diskmgr_serve(void);
    floppies and CDs change while it runs. */
 int diskmgr_set(int drive, const char *path);
 int diskmgr_drive_kind(int drive);             /* DM_FLOPPY, DM_HD, DM_CD */
+/* The same for what the drive really is: it differs from the kind only for
+   a drive the ini file fixed (a CD drive as C: or D:, a hard disk where the
+   CD-ROM drive is).  For showing the drive, not for the rules. */
+int diskmgr_drive_media(int drive);
 const char *diskmgr_drive_label(int drive);    /* "A:" ... "D:", "CD-ROM" */
 /* DM_FLOPPY, DM_HD or DM_CD by the folder of the card the path lies under;
    -1 for a path elsewhere (a built-in image is a floppy or a hard disk by

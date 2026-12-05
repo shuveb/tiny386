@@ -48,6 +48,9 @@ static SemaphoreHandle_t dm_req_done;
 static char dm_cur[DM_NDRIVES][DM_PATH_MAX];   /* "" = empty */
 static char dm_ini[DM_NDRIVES][DM_PATH_MAX];
 static uint8_t dm_fixed[DM_NDRIVES];
+/* what the drive is: its place's kind, unless the ini file put another
+   there (diskmgr_boot_config()) */
+static uint8_t dm_media[DM_NDRIVES] = { DM_FLOPPY, DM_FLOPPY, DM_HD, DM_HD, DM_CD };
 #define DM_NCLAIMS 6
 static char dm_claims[DM_NCLAIMS][DM_PATH_MAX];
 static int dm_sd;
@@ -77,6 +80,11 @@ static const char nvs_keys[DM_NDRIVES][2] = { "a", "b", "c", "d", "e" };
 int diskmgr_drive_kind(int drive)
 {
 	return drive < DM_C ? DM_FLOPPY : drive == DM_CDROM ? DM_CD : DM_HD;
+}
+
+int diskmgr_drive_media(int drive)
+{
+	return dm_media[drive];
 }
 
 const char *diskmgr_drive_label(int drive)
@@ -1161,6 +1169,7 @@ void diskmgr_boot_config(void *pcconfig)
 			/* a CD-ROM where we have a hard disk, a hard disk (hdc) where we
 			   have the CD-ROM, or the raw card, from the ini file: left alone */
 			dm_fixed[i] = 1;
+			dm_media[i] = conf->iscd[ide] ? DM_CD : DM_HD;
 			strlcpy(dm_cur[i], ini, DM_PATH_MAX);
 			ESP_LOGI(TAG, "%s %s (tiny386.ini, not changed from here)",
 				 diskmgr_drive_label(i), ini);

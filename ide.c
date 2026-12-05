@@ -410,6 +410,20 @@ struct IDEIFState {
     uint8_t cmd;
 };
 
+#ifdef DISK_ACTIVITY_HOOK
+/* The display is told of every read and write of a drive's image.  The
+   unit: 2 and 3 the first channel's drives (irq 14), 4 and 5 the second's
+   (0 and 1 are the floppy drives, misc.c). */
+void DISK_ACTIVITY_HOOK(int unit, int write);
+static void ide_activity(IDEState *s, int write)
+{
+    IDEIFState *f = s->ide_if;
+    DISK_ACTIVITY_HOOK(2 + (f->irq == 15 ? 2 : 0) + (f->drives[1] == s), write);
+}
+#else
+#define ide_activity(s, write) ((void) 0)
+#endif
+
 static void ide_sector_read_cb(void *opaque, int ret);
 static void ide_sector_read_cb_end(IDEState *s);
 static void ide_sector_write_cb2(void *opaque, int ret);
@@ -625,6 +639,7 @@ static void ide_sector_read(IDEState *s)
     printf("read sector=%" PRId64 " count=%d\n", sector_num, n);
 #endif
     s->io_nb_sectors = n;
+    ide_activity(s, 0);
     ret = s->bs->read_async(s->bs, sector_num, s->io_buffer, n, 
                             ide_sector_read_cb, s);
     if (ret < 0) {
@@ -678,6 +693,7 @@ static void ide_sector_write_cb1(IDEState *s)
 
     ide_transfer_stop(s);
     sector_num = ide_get_sector(s);
+    ide_activity(s, 1); /* (also when the block is only gathered below) */
 #if defined(DEBUG_IDE)
     printf("write sector=%" PRId64 "  count=%d\n",
            sector_num, s->io_nb_sectors);
@@ -1104,6 +1120,7 @@ static void ide_atapi_cmd_reply_end(IDEState *s)
     } else {
         /* see if a new sector must be read */
         if (s->lba != -1 && s->io_buffer_index >= s->cd_sector_size) {
+            ide_activity(s, 0);
             ret = cd_read_sector(s->bs, s->lba, s->io_buffer, s->cd_sector_size);
             if (ret < 0) {
                 ide_transfer_stop2(s);
