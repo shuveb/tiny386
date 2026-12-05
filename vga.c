@@ -2034,6 +2034,13 @@ void vga_refresh(VGAState *s,
         /* for a test script to follow: 0 blank, 1 text, 2 graphics */
         fprintf(stderr, "vga: mode %d\n", graphic_mode);
 #endif
+#ifdef PERF_DEBUG
+        {
+            /* esp/main/perfdbg.c: samples the emulator while graphics are on */
+            void perfdbg_mode(int mode);
+            perfdbg_mode(graphic_mode);
+        }
+#endif
         full_update = 1;
         s->cursor_blink_time = get_uticks();
         vga_clear_screen(s);

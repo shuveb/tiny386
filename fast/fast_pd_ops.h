@@ -215,9 +215,9 @@ pd_lods_io: {
 pd_in_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; fw8(0, cpu->cb.io_read8(cpu->cb.io, PORT)); PD_NEXT; } \
 pd_in_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; sreg16(0, cpu->cb.io_read16(cpu->cb.io, PORT)); PD_NEXT; } \
 pd_in_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; sreg32(0, cpu->cb.io_read32(cpu->cb.io, PORT)); PD_NEXT; } \
-pd_out_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write8(cpu->cb.io, PORT, fr8(0)); FAST_WROTE_ANY(); PD_NEXT; } \
-pd_out_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write16(cpu->cb.io, PORT, lreg16(0)); FAST_WROTE_ANY(); PD_NEXT; } \
-pd_out_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write32(cpu->cb.io, PORT, lreg32(0)); FAST_WROTE_ANY(); PD_NEXT; }
+pd_out_##N##b: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write8(cpu->cb.io, PORT, fr8(0)); FAST_WROTE_OUT(PORT); PD_NEXT; } \
+pd_out_##N##w: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write16(cpu->cb.io, PORT, lreg16(0)); FAST_WROTE_OUT(PORT); PD_NEXT; } \
+pd_out_##N##d: { PD_BEGIN; if (!IO_ALLOWED) goto pd_slow; FV_SKIP; cpu->cb.io_write32(cpu->cb.io, PORT, lreg32(0)); FAST_WROTE_OUT(PORT); PD_NEXT; }
 	PD_IO(i, pu->i)
 	PD_IO(dx, lreg16(2))
 	// ---- segment registers (protected mode: set_seg), PUSHA POPA ENTER, POP to memory
@@ -385,6 +385,8 @@ pd_start:
 				if (unlikely(!++jit_id)) jit_id_wrap();
 #ifdef JIT_MON
 				jit_m_ids++;
+				jit_id_why[pd_ep != jit_id_ep ? 0 : jbad != jit_bad ? 1 : cpu->seg[SEG_CS].base != jit_id_cs ? 2 :
+					   ftlb_flushes != jit_id_flushes ? 3 : 4]++;
 #endif
 #ifdef JIT_STATS
 				if (pd_ep != jit_id_ep) jit_n_id_ep++; else jit_n_id_ctx++;
@@ -468,7 +470,7 @@ pd_x87_memx: {
 	if (unlikely(!cpu->fpu || (cpu->cr0 & 0xc))) goto pd_slow;
 	PD_EA(off);
 	if (unlikely(!fpu_exec2(cpu->fpu, cpu, pu->i >> 8, pu->i & 7, pu->r, pu->sg, off))) goto pd_x87_fault;
-	if (pu->rm) pd_ep++;   // stored: may have written code
+	if (pu->rm) PD_EP_BUMP(3);   // stored: may have written code
 	PD_NEXT;
 }
 

@@ -2,7 +2,7 @@
 # pd: with pre-decoding; jit: pd plus native code for hot blocks.  Same meaning as in the top-level Makefile.
 if(NOT DEFINED USE_FAST)
     if(BOARD STREQUAL "olimexp4pc")
-        set(USE_FAST "y")
+        set(USE_FAST "jit")
     else()
         set(USE_FAST "n")
     endif()
@@ -67,6 +67,7 @@ ${JIT_SRC}
 "usb_input.c"
 "sysmon.c"
 "audiodbg.c"
+"perfdbg.c"
 "diskmgr.c"
 "overlay.c"
 "imgfs.c"
@@ -110,6 +111,7 @@ set_source_files_properties("../../vga.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3
 set_source_files_properties("../../pc.c" PROPERTIES COMPILE_FLAGS "-Wno-all -O3")
 set_source_files_properties("lcd_hdmi_lt8912b.c" PROPERTIES COMPILE_FLAGS "-O3")
 set_source_files_properties("hdmi_scale.c" PROPERTIES COMPILE_FLAGS "-O3")
+set_source_files_properties("perfdbg.c" PROPERTIES COMPILE_FLAGS "-O2")
 set_source_files_properties("../../ne2000.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../sb16.c" PROPERTIES COMPILE_FLAGS "-Wno-all")
 set_source_files_properties("../../i8257.c" PROPERTIES COMPILE_FLAGS "-Wno-all")

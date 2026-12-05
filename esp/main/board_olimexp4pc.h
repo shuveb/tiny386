@@ -11,6 +11,13 @@
 #define PSRAM_ALLOC_LEN (20 * 1024 * 1024)
 #endif
 
+// Guest instructions between two rounds of the devices (pc.c; 512 without
+// this, upstream's figure for ESP32 boards; its Android build has 4096).
+// Doom gains 4% with the plain fast path and 7 to 9% with pre-decoded
+// blocks, which a round's end cuts short (PERFORMANCE.md).  The devices are
+// looked at about every millisecond instead of eight times as often.
+#define PC_STEP_COUNT 4096
+
 // Log FreeRTOS task CPU time, stacks and heap every 10s (sysmon.c).
 #define SYSMON_PERIOD_MS 10000
 
@@ -120,6 +127,13 @@
 // Audio measurements and recording (audiodbg.c): "dm audio", "dm audio rec",
 // GET /api/debug/audio.  Off: switch it on to look into bad sound.
 //#define AUDIO_DEBUG
+// Where the emulator's time goes (perfdbg.c): samples of the emulator's
+// program counter and the cache's hit and miss counters while the PC is in
+// its first graphics mode, printed when it leaves it; "dm perf ...".  Off.
+//#define PERF_DEBUG
+// With it: the read-out of the HDMI frame buffer is stopped for that time
+// (colour bars on the screen), to see what it costs the emulator.
+//#define PERF_HDMI_OFF
 #define I2S_MCLK 13
 #define I2S_BCLK 12
 #define I2S_WS   10

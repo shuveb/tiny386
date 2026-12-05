@@ -434,7 +434,13 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 	 * them), so blocks only for more steps than that; fewer (single steps) are exact. (Stopping exactly costs 13%
 	 * on an ESP32-P4: slices then end inside blocks, and the next one starts new blocks there.) */
 	const bool pd_on = stepcount > PD_MAX && pd_init(cpu);
-	pd_ep++;                      /* devices may have written code since */
+	/* code may have been written since the last time: by a device (DMA) or by tiny386 delivering an interrupt.
+	 * (Every time, this had all blocks compared with their code again 1,150 times a second.) */
+	if (pd_slow_wrote || cpui386_ram_dirty) {
+		pd_slow_wrote = false;
+		cpui386_ram_dirty = 0;
+		PD_EP_BUMP(0);
+	}
 #define PD_UNCALL do { if (pd_call) { pd_call = false; steps += pd_saved; } } while (0)
 #define PD_GO_ON (!cpu->halt && (cpu->flags & VM) == vm0 && !(cpu->intr && (cpu->flags & IF)))
 #define PD_ENTER do { if (pd_on) goto pd_enter; } while (0)
@@ -471,17 +477,29 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 #define FAST_CODELN(a) (pd_codeln[(a) >> 12] >> (((a) >> 7) & 31) & 1)
 #define FAST_WROTE(p, size) do { \
 		const uword _wp = (uword) ((const u8 *) (p) - cpu->phys_mem), _we = _wp + (size) - 1; \
-		if (unlikely(_we < pd_ram && (FAST_CODELN(_wp) || FAST_CODELN(_we)))) pd_ep++; \
+		if (unlikely(_we < pd_ram && (FAST_CODELN(_wp) || FAST_CODELN(_we)))) PD_EP_BUMP(1); \
 	} while (0)
 #define FAST_WROTE_PAGE(p) do { \
 		const uword _wp = (uword) ((const u8 *) (p) - cpu->phys_mem); \
-		if (unlikely(_wp < pd_ram && pd_codeln[_wp >> 12])) pd_ep++; \
+		if (unlikely(_wp < pd_ram && pd_codeln[_wp >> 12])) PD_EP_BUMP(2); \
 	} while (0)
-#define FAST_WROTE_ANY() ((void) pd_ep++)
+#define FAST_WROTE_ANY() PD_EP_BUMP(3)
+	/* after instructions by tiny386, which says whether it stored where code is (pd_slow_stored) */
+#define FAST_WROTE_SLOW(why) do { if (pd_slow_wrote) { pd_slow_wrote = false; PD_EP_BUMP(why); } } while (0)
+	/* after an OUT: the device may store to RAM (DMA). Not the VGA's ports (3B0-3DF): its memory is its own,
+	 * and programs write them all the time (Doom selects a plane for every column it draws), which had every
+	 * block compared with its code again each time. Nor the timer's (40-43) and the interrupt controllers'
+	 * (20, 21, A0, A1), written in every interrupt. */
+#define FAST_WROTE_OUT(port) do { \
+		const unsigned _p = (port); \
+		if (_p - 0x3b0u >= 0x30u && _p - 0x40u >= 4u && (_p & ~0x81u) != 0x20) PD_EP_BUMP(4); \
+	} while (0)
 #else
 #define FAST_WROTE(p, size) ((void) 0)
 #define FAST_WROTE_PAGE(p) ((void) 0)
 #define FAST_WROTE_ANY() ((void) 0)
+#define FAST_WROTE_OUT(port) ((void) 0)
+#define FAST_WROTE_SLOW(why) ((void) 0)
 #endif
 	/* host address of a memory operand, or the instruction goes to tiny386. The tag is compared with the
 	 * page of the last byte, so an access across pages misses (and ftlb_miss refuses it). */
@@ -543,7 +561,7 @@ static bool fast_exec(CPUI386 *cpu, int stepcount)
 		cpu->ip = EIP_OF(ins); \
 		cpu->next_ip = EIP_OF(pc); \
 		if (!(call)) goto fault; \
-		FAST_WROTE_ANY(); \
+		FAST_WROTE_SLOW(5); \
 		ftlb_check(cpu); \
 		eip = cpu->next_ip; \
 		if ((cpu->flags & VM) != vm0 || (cpu->intr && (cpu->flags & IF))) { FV_END(eip); goto out_ip; } \
@@ -684,7 +702,7 @@ slow_eip:
 	{
 		bool ok = cpu_exec1(cpu, 1);
 		cpu->ifetch.paddr = 0;
-		FAST_WROTE_ANY();
+		FAST_WROTE_SLOW(6);
 		if (!ok) {
 			FAST_COUNT();
 			return false;
@@ -723,6 +741,9 @@ slow_eip:
 
 void cpui386_reset(CPUI386 *cpu)
 {
+#ifdef FAST_PD
+	cpui386_ram_dirty = 1;
+#endif
 	ftlb_cr0 = -1;
 	tiny386_reset(cpu);
 }

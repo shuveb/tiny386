@@ -184,6 +184,16 @@ static void sysmon_task(void *arg)
 		}
 		qsort(st, n, sizeof(st[0]), by_runtime);
 
+#ifdef FAST_JIT
+		/* no "largest": that call walks the heap under its lock, and the JIT's code is thousands of
+		   blocks in the PSRAM heap; the HDMI frame interrupt came late at every report (blue flash) */
+		fprintf(stderr, "sysmon: %u ms, heap internal %u free (min %u), psram %u free (min %u)\n",
+			(unsigned) (dt / 1000),
+			(unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+			(unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+#else
 		fprintf(stderr, "sysmon: %u ms, heap internal %u free (min %u), psram %u free (min %u, largest %u)\n",
 			(unsigned) (dt / 1000),
 			(unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -191,6 +201,7 @@ static void sysmon_task(void *arg)
 			(unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
 			(unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#endif
 		/* what drivers can use for DMA (USB endpoints, Ethernet buffers):
 		   a part of the internal RAM, and the first to run out */
 		fprintf(stderr, "sysmon:   internal for DMA %u free (largest %u)\n",
@@ -282,6 +293,16 @@ static void sysmon_task(void *arg)
 				c - c0, s - s0, i - i0, (u - u0) / 1000, jit_n_compiled, jit_n_refused, jit_n_failed, jit_n_dropped, jit_n_full,
 				jit_code_bytes >> 10);
 			c0 = c; s0 = s; i0 = i; u0 = u;
+			// why the blocks had to be checked again (fast_pd.h), in the period
+			extern unsigned long pd_ep_why[8], jit_id_why[8];
+			static unsigned long e0[8], w0[8];
+			unsigned long e[8], w[8];
+			for (int k = 0; k < 8; k++) {
+				e[k] = pd_ep_why[k] - e0[k]; e0[k] += e[k];
+				w[k] = jit_id_why[k] - w0[k]; w0[k] += w[k];
+			}
+			fprintf(stderr, "sysmon:   jit epoch moved: %lu entries, %lu stores to code lines, %lu string stores, %lu x87, %lu OUT, %lu far, %lu slow instructions; id changed: %lu epoch, %lu segments, %lu CS, %lu TLB flush, %lu TLB\n",
+				e[0], e[1], e[2], e[3], e[4], e[5], e[6], w[0], w[1], w[2], w[3], w[4]);
 		}
 #endif
 		if (missed > 0)

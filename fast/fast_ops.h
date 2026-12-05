@@ -998,7 +998,7 @@ FL(op_out_ib): FL(op_out_dx): {
 	if (!(b & 1)) cpu->cb.io_write8(cpu->cb.io, port, fr8(0));
 	else if (opsz16) cpu->cb.io_write16(cpu->cb.io, port, lreg16(0));
 	else cpu->cb.io_write32(cpu->cb.io, port, lreg32(0));
-	FAST_WROTE_ANY();   // the device may store (DMA)
+	FAST_WROTE_OUT(port);   // the device may store (DMA)
 	NEXT; }
 
 	// two-byte opcodes

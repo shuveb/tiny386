@@ -135,7 +135,9 @@ static void cpu_enable_fpu(CPUABS *cpu)
 #ifndef MIXER_BUF_LEN
 #define MIXER_BUF_LEN 128
 #endif
+#ifndef PC_STEP_COUNT   /* the board header may set it */
 #define PC_STEP_COUNT 512
+#endif
 void pcmalloc_init(void *ptr, long len);
 #else
 #define MIXER_BUF_LEN 2048
@@ -948,6 +950,13 @@ void mixer_callback (void *opaque, uint8_t *stream, int free)
 
 void load_bios_and_reset(PC *pc)
 {
+#ifdef FAST_PD
+	{
+		/* fast/fast.c: RAM is written here, its decoded copies of code are stale */
+		extern unsigned char cpui386_ram_dirty;
+		cpui386_ram_dirty = 1;
+	}
+#endif
 	if (pc->bios && pc->bios[0])
 		load_rom(pc->phys_mem, pc->bios, 0x100000, 1);
 	if (pc->vga_bios && pc->vga_bios[0])

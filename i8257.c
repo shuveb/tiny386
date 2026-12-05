@@ -443,6 +443,13 @@ int i8257_dma_write_memory(IsaDma *obj, int nchan, void *buf, int pos,
     if (i8257_is_verify_transfer(r)) {
         return len;
     }
+#ifdef FAST_PD
+    {
+        /* fast/fast.c: RAM written behind the CPU's back, its decoded copies of code may be stale */
+        extern unsigned char cpui386_ram_dirty;
+        cpui386_ram_dirty = 1;
+    }
+#endif
 
     uint8_t *p = buf;
     if (r->mode & 0x20) {

@@ -256,6 +256,9 @@ void wifi_main(const char *, const char *);
 void storage_init(void);
 void usb_setup(void);
 void sysmon_start(void);
+#ifdef PERF_DEBUG
+#include "perfdbg.h"
+#endif
 
 struct esp_ini_config {
 	const char *filename;
@@ -443,4 +446,7 @@ void app_main(void)
 	eth_start(&config.eth);
 #endif
 	sysmon_start();
+#ifdef PERF_DEBUG
+	perfdbg_init();
+#endif
 }

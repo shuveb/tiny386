@@ -319,6 +319,13 @@ static inline void pstore32(CPUI386 *cpu, uword addr, u32 val)
 }
 #endif
 
+/* For fast/ (fast_pd.h keeps decoded copies of code): where this interpreter stored to RAM.  I386_STORED: n bytes
+ * at a physical address; I386_STORED_ANY: somewhere (a device was written to, or stored a string itself). */
+#ifndef I386_STORED
+#define I386_STORED(addr, n) ((void) 0)
+#define I386_STORED_ANY() ((void) 0)
+#endif
+
 /* lazy flags */
 enum {
 	CC_ADC, CC_ADD,	CC_SBB, CC_SUB,
@@ -817,6 +824,7 @@ static void IRAM_ATTR store8(CPUI386 *cpu, OptAddr *res, u8 val)
 		return;
 	}
 	pstore8(cpu, addr, val);
+	I386_STORED(addr, 1);
 }
 
 static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
@@ -830,9 +838,12 @@ static void IRAM_ATTR store16(CPUI386 *cpu, OptAddr *res, u16 val)
 	}
 	if (likely(res->res == ADDR_OK1)) {
 		pstore16(cpu, res->addr1, val);
+		I386_STORED(res->addr1, 2);
 	} else {
 		pstore8(cpu, res->addr1, val);
 		pstore8(cpu, res->addr2, val >> 8);
+		I386_STORED(res->addr1, 1);
+		I386_STORED(res->addr2, 1);
 	}
 }
 
@@ -847,7 +858,10 @@ static void IRAM_ATTR store32(CPUI386 *cpu, OptAddr *res, u32 val)
 	}
 	if (likely(res->res == ADDR_OK1)) {
 		pstore32(cpu, res->addr1, val);
+		I386_STORED(res->addr1, 4);
 	} else {
+		I386_STORED(res->addr1, 3);   /* at most 3 bytes in each page */
+		I386_STORED(res->addr2, 3);
 		switch(res->addr1 & 0xf) {
 		case 0xf:
 			pstore8(cpu, res->addr1, val);
@@ -2905,6 +2919,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			int count1 = cpu->cb.io_read_string( \
 				cpu->cb.io, lreg16(2), \
 				cpu->phys_mem + memld.addr1, dir, count); \
+			I386_STORED_ANY(); \
 			if (count1 > 0) { \
 				count = count1; \
 				sreg ## ABIT(7, lreg ## ABIT(7) + count * dir); \
@@ -2968,6 +2983,7 @@ static bool call_isr(CPUI386 *cpu, int no, bool pusherr, int ext);
 			int count1 = cpu->cb.io_write_string( \
 				cpu->cb.io, lreg16(2), \
 				cpu->phys_mem + memls.addr1, dir, count); \
+			I386_STORED_ANY(); \
 			if (count1 > 0) { \
 				count = count1; \
 				sreg ## ABIT(6, lreg ## ABIT(6) + count * dir); \
@@ -3422,17 +3438,20 @@ static bool check_ioperm(CPUI386 *cpu, int port, int bit)
 #define OUTb(a, b, la, sa, lb, sb) \
 	int port = la(a); \
 	TRY(check_ioperm(cpu, port, 8)); \
-	cpu->cb.io_write8(cpu->cb.io, port, lb(b));
+	cpu->cb.io_write8(cpu->cb.io, port, lb(b)); \
+	I386_STORED_ANY();
 
 #define OUTw(a, b, la, sa, lb, sb) \
 	int port = la(a); \
 	TRY(check_ioperm(cpu, port, 16)); \
-	cpu->cb.io_write16(cpu->cb.io, port, lb(b));
+	cpu->cb.io_write16(cpu->cb.io, port, lb(b)); \
+	I386_STORED_ANY();
 
 #define OUTd(a, b, la, sa, lb, sb) \
 	int port = la(a); \
 	TRY(check_ioperm(cpu, port, 32)); \
-	cpu->cb.io_write32(cpu->cb.io, port, lb(b));
+	cpu->cb.io_write32(cpu->cb.io, port, lb(b)); \
+	I386_STORED_ANY();
 
 #define CLTS() \
 	cpu->cr0 &= ~(1 << 3);

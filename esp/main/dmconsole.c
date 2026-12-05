@@ -13,6 +13,8 @@
  *   dm set <key> <value>        change one: dm set scale 4:3, dm set volume 60
  *   dm set defaults
  *   dm heap                     free memory by kind
+ *   dm perf start|stop|cal      with PERF_DEBUG: sample the emulator, time
+ *   dm perf hdmi off|on         memory, stop the HDMI read-out (perfdbg.c)
  *   dm key <key>[+<key>...] ... keys through the keyboard path (so the hot
  *                               key and the menu see them): ctrl+alt+f12,
  *                               up, down, left, right, enter, esc, a..z, 0..9
@@ -36,6 +38,9 @@
 #include "settings.h"
 #ifdef AUDIO_DEBUG
 #include "audiodbg.h"
+#endif
+#ifdef PERF_DEBUG
+#include "perfdbg.h"
 #endif
 
 static const struct { const char *name; int code; } keys[] = {
@@ -247,6 +252,19 @@ static void run(char *line)
 			printf("dm: %s\n", audiodbg_rec(atoi(b)) == 0 ? "recording" : "not started");
 		else
 			audiodbg_print();
+		return;
+#endif
+#ifdef PERF_DEBUG
+	} else if (strcmp(cmd, "perf") == 0 && a) {
+		/* perfdbg.c: dm perf start|stop|cal, dm perf hdmi off|on */
+		if (strcmp(a, "start") == 0)
+			perfdbg_start();
+		else if (strcmp(a, "stop") == 0)
+			perfdbg_stop();
+		else if (strcmp(a, "cal") == 0)
+			perfdbg_cal();
+		else if (strcmp(a, "hdmi") == 0 && b)
+			perfdbg_hdmi(strcmp(b, "on") == 0);
 		return;
 #endif
 	} else if (strcmp(cmd, "heap") == 0) {

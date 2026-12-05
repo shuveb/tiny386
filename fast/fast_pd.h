@@ -71,7 +71,20 @@ static const u32 pd_zero;
 static u8 *pd_arena, *pd_free;
 static struct pd_block **pd_hash;
 static unsigned pd_gen;            /* +1 when all blocks go (link slots in them must not be written then) */
+#ifdef JIT_MON
+/* why pd_ep advanced: 0 fast_exec entered, 1 store to a line with code, 2 string store to a page with code,
+ * 3 other (x87 store), 4 OUT, 5 far call/jump/return, 6 an instruction by tiny386 */
+unsigned long pd_ep_why[8];
+/* why jit_id changed: 0 pd_ep, 1 segments or stack size, 2 CS base, 3 TLB flushed, 4 another TLB */
+unsigned long jit_id_why[8];
+#endif
 static u32 pd_ep;                  /* advanced when anything but a uop may have written code */
+/* pd_ep advanced, and why (JIT_MON counts them: the sysmon line) */
+#ifdef JIT_MON
+#define PD_EP_BUMP(why) ((void) (pd_ep++, pd_ep_why[why]++))
+#else
+#define PD_EP_BUMP(why) ((void) pd_ep++)
+#endif
 static u32 *pd_codeln;             /* per RAM page: a bit per 128-byte line with blocks' code */
 static struct pd_block **pd_lnblk; /* per 128-byte line of RAM: blocks starting there */
 static uword pd_ram;
@@ -763,6 +776,16 @@ static size_t pd_decode(CPUI386 *cpu, struct pd_block *bk, const u8 *host, const
 	return (((uintptr_t) PD_CODE(bk) + bk->nbytes + al) & ~al) - (uintptr_t) bk;
 }
 
+/* tiny386 stored n bytes (4 at most) at a physical address (I386_STORED in i386.c): pd_slow_wrote when blocks
+ * have code in a line it reached. The fast path then advances pd_ep (FAST_WROTE_SLOW) only when it is set:
+ * an interrupt is some thirty instructions by tiny386, and each used to have every block compared again. */
+static void pd_slow_stored(uword a, int n)
+{
+	const uword e = a + n - 1;
+	if (!pd_codeln || e >= pd_ram || (pd_codeln[a >> 12] >> ((a >> 7) & 31) & 1) || (pd_codeln[e >> 12] >> ((e >> 7) & 31) & 1))
+		pd_slow_wrote = true;
+}
+
 /* mark bk's lines in pd_codeln (from 3 bytes before: a 4-byte store there reaches the code) */
 static void pd_lines(CPUI386 *cpu, const struct pd_block *bk)
 {
@@ -832,7 +855,9 @@ static struct pd_block *pd_get(CPUI386 *cpu, const u8 *host, const u8 *lim, bool
 	PDS(get);
 	for (struct pd_block *bk = pd_hash[pd_hash_of(host)]; bk; bk = bk->hnext)
 		if (bk->host == host && bk->code16 == code16 && (uintptr_t) (host + bk->span) < (uintptr_t) lim) {
-			if (pd_same(bk)) return bk;
+			/* found unchanged since pd_ep last moved (as pd_run takes it): no need to compare again. Every
+			 * RET comes through here, and the compare was 6% of Doom's time on an ESP32-P4. */
+			if (bk->ep == pd_ep || pd_same(bk)) return bk;
 			if (!old) old = bk;
 		}
 	if (old && pd_redo(cpu, old, lim)) return old;
