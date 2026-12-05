@@ -315,16 +315,17 @@ without a reset of the PC, and is stored on the board.
   full height of the 1280x720 frame, 960x720, the shape a PC monitor gives every video
   mode; `square` scales it up as far as it goes with the shape of the picture as the
   VGA puts it out (640x400 becomes 1152x720, and so does a 320x200 mode, which the
-  VGA puts out as 640x400; text of 720x400 becomes 1280x711, or 1160x644 with the
-  drive panel on, which keeps 120 columns on the left). **No value
+  VGA puts out as 640x400; text of 720x400 becomes 1280x711, or 1192x662 with the
+  drive panel on, which keeps 88 columns on the left). **No value
   fills the frame by changing the picture's shape.** `filter` is how the scaled
   picture is made: `smooth` (each pixel on HDMI is the mean of what it covers) or
   `sharp` (nearest pixel).
 - `gfx_fps`: how often a second a graphics mode's video memory is looked at for
   changes. `volume`: 0 is silence.
-- `panel`: the drive panel on HDMI, a strip in the black bar left of the picture
-  with a drawing, the letter and the image's name for each drive and lights for reads
-  (green) and writes (red; the CD drive, labelled CD, has only the first). `off`: the
+- `panel`: the drive panel on HDMI, a small strip in the frame's top left corner, in
+  the black bar beside the picture, with a drawing, the letter and the image's name
+  for each drive and lights for reads (green) and writes (pink; the CD drive, labelled
+  CD, has only the first). `off`: the
   bar is black.
 - `picture`: the size of the PC's picture right now (its video mode) and the size it
   is shown at on HDMI. After a change of `scale` it follows within a tenth of a

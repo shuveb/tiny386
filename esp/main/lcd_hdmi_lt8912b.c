@@ -14,8 +14,9 @@
  * up to the frame's height, or to its width where that stops it first
  * (hdmi_scale.c).  The shape is never changed to fill the frame.
  *
- * The black bar left of the picture holds the drive panel (drivepanel.c:
- * what is in each drive, and lights for reads and writes), unless the user
+ * The top left corner, in the black bar left of the picture, holds the
+ * drive panel (drivepanel.c: what is in each drive, and lights for reads
+ * and writes), unless the user
  * turned it off; a scaled picture that would leave it no room is moved
  * right, and made a little smaller if it then does not fit.
  *
@@ -229,7 +230,6 @@ static int pic_x, pic_y, pic_w = LCD_WIDTH, pic_h = LCD_HEIGHT;
 /* a part of the buffer that has to be on show (the menu's window), if any */
 static int hold_x, hold_y, hold_w, hold_h;
 static void hdmi_flush(int y, int h);
-extern const uint8_t vgafont16[256 * 16];
 
 void lcd_view_set(int view, int smooth)
 {
@@ -326,7 +326,8 @@ int lcd_view_sync(void)
 }
 
 /*
- * The drive panel (drivepanel.c) in the bar left of the picture.
+ * The drive panel (drivepanel.c) in the frame's top left corner, in the bar
+ * left of the picture.
  *
  * ide.c and misc.c count every read and write of a drive's image here
  * (DISK_ACTIVITY_HOOK, on the emulator's task: no more than this addition);
@@ -382,7 +383,8 @@ void lcd_panel_poll(void)
 			 disk_unit_bad - 1);
 	}
 	uint32_t now = (uint32_t) (esp_timer_get_time() / 1000);
-	/* the bar left of the picture, and the strip in its middle */
+	/* the bar left of the picture has to take the strip, which is at the
+	   frame's left edge */
 	int bar = scaled ? scale.dx : HDMI_X_OFF;
 	if (!panel_want || bar < DPANEL_W) {
 		/* (lcd_view_sync() leaves the strip its room; for one call the
@@ -443,11 +445,9 @@ void lcd_panel_poll(void)
 		st.d[i].rd = lit[0][unit[i]];
 		st.d[i].wr = lit[1][unit[i]];
 	}
-	int x = ((bar - DPANEL_W) / 2) & ~3;
-	if (dpanel_update(&drive_panel, x, &st, panel_flush) < 0 && !warned_fit) {
+	if (dpanel_update(&drive_panel, 0, &st, panel_flush) < 0 && !warned_fit) {
 		warned_fit = true;
-		ESP_LOGW(TAG, "drive panel: %d drives at column %d do not fit in the frame: not shown",
-			 st.n, x);
+		ESP_LOGW(TAG, "drive panel: %d drives do not fit in the frame: not shown", st.n);
 	}
 }
 #else
@@ -786,7 +786,7 @@ void vga_task(void *arg)
 	}
 
 	hdmi_watch_start(panel);
-	dpanel_init(&drive_panel, fb, HDMI_H_RES, HDMI_V_RES, vgafont16);
+	dpanel_init(&drive_panel, fb, HDMI_H_RES, HDMI_V_RES);
 	hdmi_fb = fb;
 	hdmi_clear();
 	globals.panel = panel;

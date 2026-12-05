@@ -104,7 +104,7 @@ const SETTINGS = [
   },
   {
     key: "panel", label: "Drive panel", type: "choice", default: "on",
-    help: "The strip left of the picture: which image is in each drive, with a green light for reads and a red one for writes. Off: the bar is plain black. With it on, the widest pictures of Largest, square pixels (text, and 640x350 graphics) are a little smaller, to leave it room.",
+    help: "The small strip in the top left corner: which image is in each drive, with a green light for reads and a pink one for writes. Off: the bar is plain black. With it on, the widest pictures of Largest, square pixels (text, and 640x350 graphics) are a little smaller, to leave it room.",
     choices: [
       { value: "off", label: "Off" },
       { value: "on", label: "On" },
@@ -119,10 +119,10 @@ function pictureText() {
   let dw = w, dh = h;
   if (S.settings.scale === "4:3") [dw, dh] = [960, 720];
   else if (S.settings.scale === "square") {
-    // (hdmi_scale_fit_beside(): the drive panel keeps 120 columns on the left)
+    // (hdmi_scale_fit_beside(): the drive panel keeps 88 columns on the left)
     const fit = (fw) => (720 * w <= fw * h ? [Math.floor((720 * w) / h) & ~3, 720] : [fw, Math.floor((fw * h) / w)]);
     [dw, dh] = fit(1280);
-    if (S.settings.panel === "on" && (((1280 - dw) / 2) & ~3) < 120) [dw, dh] = fit(1160);
+    if (S.settings.panel === "on" && (((1280 - dw) / 2) & ~3) < 88) [dw, dh] = fit(1192);
   }
   return `${w}x${h} shown ${dw}x${dh}`;
 }

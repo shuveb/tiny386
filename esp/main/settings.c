@@ -62,8 +62,8 @@ static const setting_info_t infos[SET_COUNT] = {
 	},
 	[SET_PANEL] = {
 		.key = "panel", .label = "Drive panel",
-		.help = "The strip left of the picture: which image is in each\n"
-			"drive, with a green light for reads and a red one for\n"
+		.help = "The small strip in the top left corner: which image is in\n"
+			"each drive, with a green light for reads and a pink one for\n"
 			"writes. Off: the bar is plain black. With it on, the\n"
 			"widest pictures of Largest, square pixels (text, and\n"
 			"640x350 graphics) are a little smaller, to leave it room.",

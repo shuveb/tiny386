@@ -1043,13 +1043,13 @@ try {
   await expect(card("scale").getByText("Largest, square pixels"), "the third size is called Largest, square pixels");
   await expect(card("panel").getByText("Drive panel", { exact: true }), "and Drive panel");
   check(await card("panel").getByRole("radio", { name: "On" }).isChecked(), "the drive panel is on at the start");
-  await expect(page.getByTestId("picture").getByText("720x400 shown 1160x644"), "square pixels: text is as wide as the drive panel leaves, 1160x644, the same shape as 720x400");
+  await expect(page.getByTestId("picture").getByText("720x400 shown 1192x662"), "square pixels: text is as wide as the drive panel leaves, 1192x662, the same shape as 720x400");
   await card("panel").getByRole("radio", { name: "Off" }).check();
   await until(async () => (await settingOf("panel")) === "off", "choosing Off turns the drive panel off on the board");
   await expect(page.getByTestId("picture").getByText("720x400 shown 1280x711"), "without the panel text fills the width, 1280x711");
   await card("panel").getByRole("radio", { name: "On" }).check();
   await until(async () => (await settingOf("panel")) === "on", "and On turns it on again");
-  await expect(page.getByTestId("picture").getByText("720x400 shown 1160x644"), "with the panel back the text is 1160x644 again");
+  await expect(page.getByTestId("picture").getByText("720x400 shown 1192x662"), "with the panel back the text is 1192x662 again");
   await mock("mode=640x480");
   await expect(page.getByTestId("picture").getByText("640x480 shown 960x720"), "a new video mode on the PC is followed (640x480 shown 960x720)");
   await card("filter").getByRole("radio", { name: "Sharp" }).check();
