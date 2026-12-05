@@ -14,25 +14,31 @@
 #define DM_NAME_MAX 40
 #define DM_ID_MAX 80
 #define DM_MAX_IMAGES 160
-/* Folders in /sdcard/FLOPPY and /sdcard/HDD: this many below each other, and
+/* Folders in /sdcard/FLOPPY, /sdcard/HDD and /sdcard/CDROM: this many below each other, and
    this many in all.  Their names are 1 to 8 characters and have no dot, so
    the deepest image's path is 63 characters. */
 #define DM_MAX_DEPTH 4
 #define DM_MAX_FOLDERS 64
 
-enum { DM_A, DM_B, DM_C, DM_D, DM_NDRIVES };
-enum { DM_FLOPPY, DM_HD };
+/* A: B: floppies, C: D: hard disks (first IDE channel), and the CD-ROM
+   drive (the second channel's master; DOS gives it the first free letter,
+   so the user is told "CD-ROM", and "e" is only its name in NVS, in the
+   API and in an image's in_use) */
+enum { DM_A, DM_B, DM_C, DM_D, DM_E, DM_NDRIVES };
+#define DM_CDROM DM_E
+#define DM_CD_IDE_INDEX 2       /* PCConfig.disks[], pc_change_cd() */
+enum { DM_FLOPPY, DM_HD, DM_CD };
 
 enum {
 	DM_OK = 0,
 	DM_ERR_INUSE,     /* the image is in a drive */
 	DM_ERR_BUSY,      /* the image is being read or written by someone else */
 	DM_ERR_NOTFOUND,
-	DM_ERR_KIND,      /* a floppy for a hard disk drive, or the reverse */
+	DM_ERR_KIND,      /* a floppy for a hard disk drive, a CD for a floppy drive, ... */
 	DM_ERR_OPEN,      /* the emulator could not open it */
 	DM_ERR_TIMEOUT,   /* the emulator did not answer */
-	DM_ERR_FIXED,     /* the drive is not ours to change (a CD, the raw card) */
-	DM_ERR_NAME,      /* not an 8.3 name */
+	DM_ERR_FIXED,     /* the drive is not ours to change (the ini file's CD or raw card) */
+	DM_ERR_NAME,      /* not an 8.3 name ending in .IMG (.ISO for a CD image) */
 	DM_ERR_EXISTS,
 	DM_ERR_NOSPACE,
 	DM_ERR_NOSD,
@@ -49,7 +55,8 @@ enum {
 	DM_ERR_DEPTH,     /* folders more than DM_MAX_DEPTH below each other */
 	DM_ERR_NOTEMPTY,  /* a folder with something in it */
 	DM_ERR_FOREIGN,   /* a folder with files in it that are not images: not deleted */
-	DM_ERR_CROSS,     /* a move between FLOPPY and HDD, or into the folder itself */
+	DM_ERR_CROSS,     /* a move between FLOPPY, HDD and CDROM, or into the folder itself */
+	DM_ERR_NOFS,      /* a CD image: there is no looking into it */
 	DM_ERR_FOLDERS,   /* DM_MAX_FOLDERS folders are there: no more */
 };
 
@@ -63,6 +70,7 @@ enum {
 
 #define DM_DIR_FLOPPY  "/sdcard/FLOPPY"
 #define DM_DIR_HDD     "/sdcard/HDD"
+#define DM_DIR_CDROM   "/sdcard/CDROM"
 #define DM_DIR_BUILTIN "/spiflash"
 
 typedef struct {
@@ -70,9 +78,9 @@ typedef struct {
 	char id[DM_ID_MAX];       /* "hdd/DOS/GAMES.IMG" */
 	char name[DM_NAME_MAX];   /* "GAMES.IMG" */
 	int64_t size;
-	uint8_t kind;             /* DM_FLOPPY, DM_HD */
+	uint8_t kind;             /* DM_FLOPPY, DM_HD, DM_CD */
 	uint8_t builtin;
-	char in_use;              /* 'a'..'d', or 0 */
+	char in_use;              /* 'a'..'e', or 0 */
 	uint8_t busy;
 } dm_image_t;
 
@@ -101,13 +109,24 @@ void diskmgr_poll(void);
    this from its own loop while the PC is paused). */
 void diskmgr_serve(void);
 
-/* Any task.  path NULL or "": empty the drive.  Hard disks reset the PC. */
+/* Any task.  path NULL or "": empty the drive.  Hard disks reset the PC;
+   floppies and CDs change while it runs. */
 int diskmgr_set(int drive, const char *path);
+int diskmgr_drive_kind(int drive);             /* DM_FLOPPY, DM_HD, DM_CD */
+const char *diskmgr_drive_label(int drive);    /* "A:" ... "D:", "CD-ROM" */
+/* DM_FLOPPY, DM_HD or DM_CD by the folder of the card the path lies under;
+   -1 for a path elsewhere (a built-in image is a floppy or a hard disk by
+   its size) */
+int diskmgr_path_kind(const char *path);
+const char *diskmgr_kind_ext(int kind);        /* ".IMG", for DM_CD ".ISO" */
+const char *diskmgr_kind_dir(int kind);        /* DM_DIR_FLOPPY, ... */
+/* the size of a CD image: whole 2048-byte sectors, 17 of them at least */
+int diskmgr_cd_size(int64_t size);
 int diskmgr_reset(void);
 int diskmgr_defaults(void);
 void diskmgr_drive_path(int drive, char *out /* DM_PATH_MAX */);
 int diskmgr_drive_fixed(int drive);
-/* 'a'..'d' when the image is in a drive, else 0 */
+/* 'a'..'e' when the image is in a drive, else 0 */
 char diskmgr_in_use(const char *path);
 
 /* The images, and the folders on the card (DM_MAX_FOLDERS of them: the
@@ -130,8 +149,9 @@ int64_t diskmgr_max_image(void);
    DM_ERR_TOOBIG, DM_ERR_FAT32CARD, DM_ERR_NOSD, DM_ERR_IO (the card's file
    system could not be read) */
 int diskmgr_size_err(int64_t size);
-/* UPLOAD.BAK in /sdcard/FLOPPY or /sdcard/HDD back among the images, as
-   RESCUEn.IMG; 0 when there is none left, -1 when it could not be renamed */
+/* UPLOAD.BAK in /sdcard/FLOPPY, /sdcard/HDD or /sdcard/CDROM back among the
+   images, as RESCUEn.IMG (.ISO); 0 when there is none left, -1 when it could
+   not be renamed */
 int diskmgr_rescue_bak(const char *dir);
 /* 2^28 - 1 sectors, the most 28-bit LBA counts (no 48-bit LBA in ide.c): 128 GB */
 #define DM_IMAGE_MAX ((((int64_t) 1 << 28) - 1) * 512)
@@ -154,11 +174,13 @@ int diskmgr_is_builtin(const char *path);
 int diskmgr_name_ok(const char *name);
 /* "GAMES.IMG": the same, ending in .IMG (only those are listed) */
 int diskmgr_image_name_ok(const char *name);
+/* the same for an image of that kind: "GAMES.IMG", for DM_CD "GAMES.ISO" */
+int diskmgr_kind_name_ok(const char *name, int kind);
 /* "GAMES": the same, without a dot (a folder on the card) */
 int diskmgr_folder_name_ok(const char *name);
 
-/* Folders on the card.  A folder's id is "floppy" or "hdd" (the top ones,
-   which are always there) and the folders below, "hdd/DOS/GAMES". */
+/* Folders on the card.  A folder's id is "floppy", "hdd" or "cdrom" (the top
+   ones, which are always there) and the folders below, "hdd/DOS/GAMES". */
 int diskmgr_folder_path(const char *id, char *path /* DM_PATH_MAX */);
 /* DM_OK when the folder an image's path lies in is there, else DM_ERR_NOFOLDER */
 int diskmgr_image_folder_ok(const char *image_path);
@@ -169,7 +191,7 @@ int diskmgr_mkdir(const char *id);
 int diskmgr_rmdir(const char *id, int recursive);
 /* Rename or move an image ("floppy/A.IMG" to "floppy/GAMES/B.IMG") or a
    folder with all that is in it ("hdd/DOS" to "hdd/OLD/DOS").  Never from
-   floppy to hdd or back, never onto something that is there. */
+   one of floppy, hdd and cdrom to another, never onto something that is there. */
 int diskmgr_move(const char *from_id, const char *to_id);
 
 /* The claim of a task that reads or writes an image file: it fails when the

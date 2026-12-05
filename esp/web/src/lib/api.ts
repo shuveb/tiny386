@@ -1,21 +1,24 @@
 // Client for the board's HTTP API. The contract is ../../API.md.
 
-export type DriveLetter = "a" | "b" | "c" | "d";
-export type ImageKind = "floppy" | "hd";
-export type ImageDir = "floppy" | "hdd" | "builtin";
+/** a, b: floppy drives; c, d: hard disks; e: the CD-ROM drive (DOS gives it another letter) */
+export type DriveLetter = "a" | "b" | "c" | "d" | "e";
+export type ImageKind = "floppy" | "hd" | "cd";
+export type ImageDir = "floppy" | "hdd" | "cdrom" | "builtin";
 export type SdFs = "exfat" | "fat32" | "fat16";
 
 export interface Drive {
   image: string | null;
   path: string | null;
+  /** the kind of image the drive takes */
+  kind: ImageKind;
   /** set in tiny386.ini (a CD-ROM, the raw SD card): cannot be changed here */
   fixed: boolean;
 }
-/** A folder of images: "floppy", "hdd" and "builtin" (always there), or one made on the
- *  card below floppy or hdd, "hdd/DOS/GAMES". */
+/** A folder of images: "floppy", "hdd", "cdrom" and "builtin" (always there), or one made
+ *  on the card below one of the first three, "hdd/DOS/GAMES". */
 export type FolderId = string;
 export interface DiskImage {
-  /** its folder and its name: "hdd/DOS/GAMES.IMG" */
+  /** its folder and its name: "hdd/DOS/GAMES.IMG", "cdrom/QUAKE.ISO" */
   id: string;
   name: string;
   /** the folder it is in: "hdd/DOS" */
@@ -38,9 +41,9 @@ export interface Job {
 export interface BoardState {
   drives: Record<DriveLetter, Drive>;
   images: DiskImage[];
-  /** the folders made on the card ("hdd/DOS"), without "floppy" and "hdd" themselves */
+  /** the folders made on the card ("hdd/DOS"), without "floppy", "hdd" and "cdrom" themselves */
   folders: FolderId[];
-  /** how many folders can lie below each other under floppy or hdd */
+  /** how many folders can lie below each other under floppy, hdd or cdrom */
   folder_depth: number;
   /** the lists are not everything on the card (over 160 images or 64 folders, or a folder that cannot be read) */
   truncated: boolean;

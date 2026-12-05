@@ -6,6 +6,7 @@
  *   dm state                    drives, images, job, network
  *   dm fd a|b <path>|-          floppy in or out
  *   dm hd c|d <path>|-          hard disk in or out (resets the PC)
+ *   dm cd <path>|-              disc in the CD-ROM drive, or out (/sdcard/CDROM/X.ISO)
  *   dm reset | dm defaults
  *   dm create NAME.IMG <MB> empty|freedos    (any size from 32 to 32768)
  *   dm format erase [exfat|fat32]            (an unreadable card only)
@@ -144,7 +145,8 @@ static void cmd_state(void)
 		folders = heap_caps_malloc(sizeof(dm_folder_t) * DM_MAX_FOLDERS, MALLOC_CAP_SPIRAM);
 	for (int i = 0; i < DM_NDRIVES; i++) {
 		diskmgr_drive_path(i, path);
-		printf("dm: %c: %s\n", 'A' + i, path[0] ? path : "(empty)");
+		printf("dm: %s %s\n", i == DM_CDROM ? "CD:" : diskmgr_drive_label(i),
+		       path[0] ? path : "(empty)");
 	}
 	if (!list || !folders)
 		printf("dm: no memory for the list of images\n");
@@ -154,7 +156,7 @@ static void cmd_state(void)
 	for (int i = 0; i < nfolders; i++)
 		printf("dm: folder %s\n", folders[i].id);
 	for (int i = 0; i < n; i++)
-		printf("dm: image %s %s %lld%s%s\n", list[i].id, list[i].kind == DM_FLOPPY ? "floppy" : "hd",
+		printf("dm: image %s %s %lld%s%s\n", list[i].id, list[i].kind == DM_FLOPPY ? "floppy" : list[i].kind == DM_CD ? "cd" : "hd",
 		       (long long) list[i].size, list[i].in_use ? " in-use" : "", list[i].busy ? " busy" : "");
 	diskmgr_job(&job);
 	printf("dm: job %s active=%d finished=%d %lld/%lld %s\n", job.name, job.active, job.finished,
@@ -241,8 +243,11 @@ static void run(char *line)
 		return;
 	} else if ((strcmp(cmd, "fd") == 0 || strcmp(cmd, "hd") == 0) && a && b) {
 		int drive = tolower((unsigned char) a[0]) - 'a';
-		if (drive >= 0 && drive < DM_NDRIVES && (cmd[0] == 'f') == (drive < DM_C))
+		if (drive >= 0 && drive < DM_NDRIVES &&
+		    diskmgr_drive_kind(drive) == (cmd[0] == 'f' ? DM_FLOPPY : DM_HD))
 			err = diskmgr_set(drive, strcmp(b, "-") == 0 ? NULL : b);
+	} else if (strcmp(cmd, "cd") == 0 && a) {
+		err = diskmgr_set(DM_CDROM, strcmp(a, "-") == 0 ? NULL : a);
 	} else if (strcmp(cmd, "set") == 0) {
 		cmd_set(a, b);
 		return;

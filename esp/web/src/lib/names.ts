@@ -44,17 +44,25 @@ export function folderNameError(name: string): string | null {
   return nameError(name);
 }
 
-/** Adds `.IMG` when the name has no extension: the board lists only *.IMG as images. */
-export function asImageName(name: string): string {
-  return name && !name.includes(".") ? `${name}.IMG` : name;
+/** How image names end: ".ISO" under cdrom (CD images), ".IMG" under floppy and hdd. */
+export type ImageExt = ".IMG" | ".ISO";
+/** top: the top folder, or any folder or image id ("cdrom", "cdrom/GAMES", "hdd/A.IMG"). */
+export const imageExt = (top: string): ImageExt => (top.split("/")[0] === "cdrom" ? ".ISO" : ".IMG");
+
+/** Adds the extension when the name has none: the board lists only *.IMG (under cdrom:
+ *  *.ISO) as images. */
+export function asImageName(name: string, ext: ImageExt = ".IMG"): string {
+  return name && !name.includes(".") ? `${name}${ext}` : name;
 }
 
-/** Null when `name` can be an image's name (8.3 ending in .IMG), else what is wrong with it. */
-export function imageNameError(name: string): string | null {
-  return nameError(name) ?? (name.endsWith(".IMG") ? null : "Image names end in .IMG");
+/** Null when `name` can be an image's name (8.3 ending in .IMG, or .ISO for a CD image),
+ *  else what is wrong with it. */
+export function imageNameError(name: string, ext: ImageExt = ".IMG"): string | null {
+  return nameError(name) ?? (name.endsWith(ext) ? null : ext === ".ISO" ? "CD image names end in .ISO" : "Image names end in .IMG");
 }
 
-/** Upper-case 8.3 image name proposed for a file called `original`: its base name and .IMG. */
-export function proposeImageName(original: string): string {
-  return `${proposeName(original).split(".")[0]}.IMG`;
+/** Upper-case 8.3 image name proposed for a file called `original`: its base name and
+ *  the extension. */
+export function proposeImageName(original: string, ext: ImageExt = ".IMG"): string {
+  return `${proposeName(original).split(".")[0]}${ext}`;
 }

@@ -799,7 +799,8 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 	pc->ide2 = ide_allocate(15, pc->pic, set_irq);
 	const char **disks = conf->disks;
 	for (int i = 0; i < 4; i++) {
-		if (!disks[i] || disks[i][0] == 0)
+		/* (a CD drive may be empty: "cdc =" in the ini file) */
+		if ((!disks[i] || disks[i][0] == 0) && !conf->iscd[i])
 			continue;
 		int ret;
 		if (i < 2) {
@@ -905,6 +906,16 @@ int pc_change_hd(PC *pc, int drive, const char *path)
 	if (pc->fill_cmos)
 		ide_fill_cmos(pc->ide, pc->cmos, cmos_set);
 	return 0;
+}
+
+/* Another disc in a CD drive (0, 1: first IDE channel; 2, 3: second), or
+   none (path NULL), while the machine runs; no reset is needed.  -1: no CD
+   drive there, or the file cannot be opened; nothing has changed then. */
+int pc_change_cd(PC *pc, int drive, const char *path)
+{
+	if (drive < 0 || drive > 3)
+		return -1;
+	return ide_change_cd(drive < 2 ? pc->ide : pc->ide2, drive & 1, path);
 }
 
 void mixer_callback (void *opaque, uint8_t *stream, int free)

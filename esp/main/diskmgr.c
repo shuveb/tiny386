@@ -72,7 +72,33 @@ static dm_job_t dm_job;
 const int diskmgr_hd_sizes_mb[] = { 32, 64, 128, 256, 504, 1024, 2048,
 				    4096, 8192, 16384, 32768, 0 };
 
-static const char nvs_keys[DM_NDRIVES][2] = { "a", "b", "c", "d" };
+static const char nvs_keys[DM_NDRIVES][2] = { "a", "b", "c", "d", "e" };
+
+int diskmgr_drive_kind(int drive)
+{
+	return drive < DM_C ? DM_FLOPPY : drive == DM_CDROM ? DM_CD : DM_HD;
+}
+
+const char *diskmgr_drive_label(int drive)
+{
+	static const char *const labels[DM_NDRIVES] = { "A:", "B:", "C:", "D:", "CD-ROM" };
+	return labels[drive];
+}
+
+const char *diskmgr_kind_ext(int kind)
+{
+	return kind == DM_CD ? ".ISO" : ".IMG";
+}
+
+const char *diskmgr_kind_dir(int kind)
+{
+	return kind == DM_FLOPPY ? DM_DIR_FLOPPY : kind == DM_CD ? DM_DIR_CDROM : DM_DIR_HDD;
+}
+
+int diskmgr_cd_size(int64_t size)
+{
+	return size >= 17 * 2048 && size % 2048 == 0;
+}
 
 const char *diskmgr_strerror(int err)
 {
@@ -85,7 +111,9 @@ const char *diskmgr_strerror(int err)
 	case DM_ERR_OPEN: return "The image could not be opened";
 	case DM_ERR_TIMEOUT: return "The emulator did not answer";
 	case DM_ERR_FIXED: return "This drive is set in tiny386.ini and cannot be changed here";
-	case DM_ERR_NAME: return "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
+	case DM_ERR_NAME:
+		return "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG), "
+		       "CD images in .ISO";
 	case DM_ERR_EXISTS: return "The name is already taken";
 	case DM_ERR_NOSPACE: return "Not enough space on the SD card";
 	case DM_ERR_NOSD:
@@ -109,8 +137,9 @@ const char *diskmgr_strerror(int err)
 	case DM_ERR_FOREIGN:
 		return "The folder holds files that are not images: they are left, and the folder with them";
 	case DM_ERR_CROSS:
-		return "Floppy images stay under floppy and hard disk images under hdd, "
-		       "and a folder cannot go into itself";
+		return "Floppy images stay under floppy, hard disk images under hdd and "
+		       "CD images under cdrom, and a folder cannot go into itself";
+	case DM_ERR_NOFS: return "CD images cannot be looked into";
 	case DM_ERR_FOLDERS: return "The card has 64 folders of images: no more can be made";
 	}
 	return "Error";
@@ -186,10 +215,15 @@ int diskmgr_name_ok(const char *name)
 	return base >= 1 && base <= 8 && ext <= 3 && !(dot && ext == 0);
 }
 
-int diskmgr_image_name_ok(const char *name)
+int diskmgr_kind_name_ok(const char *name, int kind)
 {
 	size_t n = strlen(name);
-	return diskmgr_name_ok(name) && n > 4 && strcmp(name + n - 4, ".IMG") == 0;
+	return diskmgr_name_ok(name) && n > 4 && strcmp(name + n - 4, diskmgr_kind_ext(kind)) == 0;
+}
+
+int diskmgr_image_name_ok(const char *name)
+{
+	return diskmgr_kind_name_ok(name, DM_HD);
 }
 
 int diskmgr_folder_name_ok(const char *name)
@@ -197,10 +231,21 @@ int diskmgr_folder_name_ok(const char *name)
 	return diskmgr_name_ok(name) && !strchr(name, '.');
 }
 
+/* (the first three in the order of DM_FLOPPY, DM_HD, DM_CD) */
 static const struct { const char *dir, *name; } dm_tops[] = {
-	{ DM_DIR_FLOPPY, "floppy" }, { DM_DIR_HDD, "hdd" }, { DM_DIR_BUILTIN, "builtin" },
+	{ DM_DIR_FLOPPY, "floppy" }, { DM_DIR_HDD, "hdd" }, { DM_DIR_CDROM, "cdrom" },
+	{ DM_DIR_BUILTIN, "builtin" },
 };
-#define DM_TOP_BUILTIN 2
+#define DM_TOP_BUILTIN 3
+#define DM_NTOPS 4
+
+int diskmgr_path_kind(const char *path)
+{
+	for (int i = 0; i < DM_TOP_BUILTIN; i++)
+		if (strcasecmp(path, dm_tops[i].dir) == 0 || under(path, dm_tops[i].dir))
+			return i;
+	return -1;
+}
 
 /* The path an id stands for: an image's ("hdd/DOS/GAMES.IMG"), or a folder's
    ("hdd", "hdd/DOS").  Every part is checked, so nothing but names gets
@@ -210,7 +255,7 @@ static int parse_id(const char *id, char *path, int image)
 	size_t n = strcspn(id, "/");
 	const char *rest = id + n;      /* "", or "/DOS/GAMES.IMG" */
 	int top = -1, depth = 0;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < DM_NTOPS; i++)
 		if (strlen(dm_tops[i].name) == n && strncmp(id, dm_tops[i].name, n) == 0)
 			top = i;
 	if (top < 0 || strlen(id) >= DM_ID_MAX || (image && !rest[0]))
@@ -237,7 +282,7 @@ static int parse_id(const char *id, char *path, int image)
 		memcpy(part, name, n);
 		part[n] = 0;
 		if (last) {
-			if (!diskmgr_image_name_ok(part))
+			if (!diskmgr_kind_name_ok(part, top))
 				return DM_ERR_NAME;
 		} else {
 			if (!diskmgr_folder_name_ok(part))
@@ -263,7 +308,7 @@ int diskmgr_folder_path(const char *id, char *path)
 
 int diskmgr_path_to_id(const char *path, char *id)
 {
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < DM_NTOPS; i++) {
 		const char *dir = dm_tops[i].dir;
 		if (!(i == DM_TOP_BUILTIN ? has_prefix(path, dir) : under(path, dir)))
 			continue;
@@ -279,13 +324,13 @@ int diskmgr_path_to_id(const char *path, char *id)
 	return DM_ERR_NOTFOUND;
 }
 
-/* floppy or hard disk, by where the image is; built-in ones by their size */
+/* floppy, hard disk or CD, by where the image is; built-in ones (floppy or
+   hard disk) by their size */
 static int image_kind(const char *path, int64_t size)
 {
-	if (under(path, DM_DIR_FLOPPY))
-		return DM_FLOPPY;
-	if (under(path, DM_DIR_HDD))
-		return DM_HD;
+	int kind = diskmgr_path_kind(path);
+	if (kind >= 0)
+		return kind;
 	return size <= 2949120 && diskmgr_floppy_size(size) ? DM_FLOPPY : DM_HD;
 }
 
@@ -448,22 +493,25 @@ static int make_dir(const char *dir)
    diskmgr_sd_error() saying what is wrong. */
 static void sd_ready(void)
 {
-	int bad = make_dir(DM_DIR_FLOPPY);
-	bad |= make_dir(DM_DIR_HDD);
+	int bad = 0;
+	for (int i = 0; i < DM_TOP_BUILTIN; i++)
+		bad |= make_dir(dm_tops[i].dir);
 	if (bad)
-		dm_sd_error = "The FLOPPY and HDD folders could not be made on the SD card "
+		dm_sd_error = "The FLOPPY, HDD and CDROM folders could not be made on the SD card "
 			      "(is it write-protected or damaged?)";
-	/* what a broken upload left behind */
-	unlink(DM_DIR_FLOPPY "/UPLOAD.TMP");
-	unlink(DM_DIR_HDD "/UPLOAD.TMP");
-	diskmgr_rescue_bak(DM_DIR_FLOPPY);
-	diskmgr_rescue_bak(DM_DIR_HDD);
+	for (int i = 0; i < DM_TOP_BUILTIN; i++) {
+		char tmp[DM_PATH_MAX];
+		/* what a broken upload left behind */
+		snprintf(tmp, sizeof(tmp), "%s/UPLOAD.TMP", dm_tops[i].dir);
+		unlink(tmp);
+		diskmgr_rescue_bak(dm_tops[i].dir);
+	}
 }
 
 /* UPLOAD.BAK is an image that stepped aside for the upload replacing it
    (web.c).  One that is still there was never replaced (the power went, or
    both renames failed), and may be the only copy: it gets a name the lists
-   show, RESCUE0.IMG to RESCUE9.IMG.  0: there is no UPLOAD.BAK (any more);
+   show, RESCUE0.IMG to RESCUE9.IMG (.ISO in CDROM).  0: there is no UPLOAD.BAK (any more);
    -1: there is one and it could not be renamed. */
 int diskmgr_rescue_bak(const char *dir)
 {
@@ -474,7 +522,8 @@ int diskmgr_rescue_bak(const char *dir)
 	if (file_size(bak, &size) != 0)
 		return errno == ENOENT ? 0 : -1;
 	for (int i = 0; i < 10; i++) {
-		snprintf(to, sizeof(to), "%s/RESCUE%d.IMG", dir, i);
+		snprintf(to, sizeof(to), "%s/RESCUE%d%s", dir, i,
+			 diskmgr_kind_ext(diskmgr_path_kind(dir)));
 		if (file_size(to, &size) == 0 || errno != ENOENT)
 			continue;
 		if (rename(bak, to) != 0)
@@ -574,10 +623,12 @@ int diskmgr_sd_space(uint64_t *total, uint64_t *free_bytes)
 	return err == ESP_OK ? 0 : -1;
 }
 
-static int is_image_name(const char *name)
+/* a file the manager shows in a folder of that kind (-1: the built-in ones) */
+static int is_image_name(const char *name, int kind)
 {
 	size_t len = strlen(name);
-	return len >= 5 && len < DM_NAME_MAX && strcasecmp(name + len - 4, ".img") == 0;
+	return len >= 5 && len < DM_NAME_MAX &&
+	       strcasecmp(name + len - 4, diskmgr_kind_ext(kind)) == 0;
 }
 
 /* A folder the manager shows: its name, in upper case, in out; else 0 (a
@@ -622,6 +673,7 @@ static void scan_dir(struct scan *s, const char *dir, const char *id)
 	}
 	struct dirent *e;
 	int builtin = strcmp(dir, DM_DIR_BUILTIN) == 0;
+	int kind = diskmgr_path_kind(dir);
 	int depth = depth_of(id);
 	char name[12];
 	while ((e = readdir(d)) != NULL) {
@@ -639,7 +691,7 @@ static void scan_dir(struct scan *s, const char *dir, const char *id)
 			snprintf(s->folders[s->nf++].id, DM_ID_MAX, "%s/%s", id, name);
 			continue;
 		}
-		if (!is_image_name(e->d_name))
+		if (!is_image_name(e->d_name, kind))
 			continue;   /* (UPLOAD.TMP, the ini file, ...) */
 		if (s->n >= s->max) {
 			if (!said_images)
@@ -675,8 +727,8 @@ int diskmgr_list(dm_image_t *out, int max, dm_folder_t *folders, int *nfolders, 
 	char path[DM_PATH_MAX];
 	scan_dir(&s, DM_DIR_BUILTIN, "builtin");
 	if (dm_sd) {
-		scan_dir(&s, DM_DIR_FLOPPY, "floppy");
-		scan_dir(&s, DM_DIR_HDD, "hdd");
+		for (int i = 0; i < DM_TOP_BUILTIN; i++)
+			scan_dir(&s, dm_tops[i].dir, dm_tops[i].name);
 		/* (the list grows while it is gone through) */
 		for (int i = 0; i < s.nf; i++)
 			if (parse_id(folders[i].id, path, 0) == DM_OK)
@@ -767,20 +819,22 @@ int diskmgr_mkdir(const char *id)
 	if (err)
 		return err;
 	if (!strchr(id, '/'))
-		return DM_ERR_EXISTS;   /* (floppy and hdd themselves) */
+		return DM_ERR_EXISTS;   /* (floppy, hdd and cdrom themselves) */
 	parent_of(path, parent);
 	if (!is_dir(parent))
 		return DM_ERR_NOFOLDER;
 	if (exists(path))
 		return DM_ERR_EXISTS;
 	/* one more than the lists hold would be made and never shown */
-	strlcpy(work, DM_DIR_FLOPPY, sizeof(work));
-	int nf = count_folders(work, 0);
-	strlcpy(work, DM_DIR_HDD, sizeof(work));
-	int nh = count_folders(work, 0);
-	if (nf < 0 || nh < 0)
-		return DM_ERR_IO;
-	if (nf + nh >= DM_MAX_FOLDERS)
+	int have = 0;
+	for (int i = 0; i < DM_TOP_BUILTIN; i++) {
+		strlcpy(work, dm_tops[i].dir, sizeof(work));
+		int n = count_folders(work, 0);
+		if (n < 0)
+			return DM_ERR_IO;
+		have += n;
+	}
+	if (have >= DM_MAX_FOLDERS)
 		return DM_ERR_FOLDERS;
 	if (mkdir(path, 0777) != 0) {
 		ESP_LOGE(TAG, "mkdir %s: %s", path, strerror(errno));
@@ -843,6 +897,7 @@ static int rmdir_error(const char *path, int not_empty)
 static int remove_tree(char *path, int depth)
 {
 	size_t len = strlen(path);
+	int kind = diskmgr_path_kind(path);
 	int kept = 0;   /* folders in path that had to stay: the first of its folders */
 	for (;;) {
 		struct dirent *e;
@@ -861,7 +916,7 @@ static int remove_tree(char *path, int depth)
 					strcpy(next, sub);
 				continue;
 			}
-			if (!is_image_name(e->d_name))
+			if (!is_image_name(e->d_name, kind))
 				continue;
 			snprintf(path + len, WORK_MAX - len, "/%s", e->d_name);
 			if (unlink_image(path) != 0) {
@@ -898,7 +953,7 @@ int diskmgr_rmdir(const char *id, int recursive)
 	if (err)
 		return err;
 	if (!strchr(id, '/'))
-		return DM_ERR_ARG;      /* (floppy and hdd themselves stay) */
+		return DM_ERR_ARG;      /* (floppy, hdd and cdrom themselves stay) */
 	if (!is_dir(path))
 		return DM_ERR_NOFOLDER;
 	imgfs_drop(NULL);       /* the web side's mounts, if idle */
@@ -922,7 +977,8 @@ int diskmgr_move(const char *from_id, const char *to_id)
 	char from[DM_PATH_MAX], to[DM_PATH_MAX], parent[DM_PATH_MAX], work[WORK_MAX];
 	size_t n = strlen(from_id);
 	/* (folders have no dot in their names) */
-	int image = n > 4 && strcasecmp(from_id + n - 4, ".IMG") == 0;
+	int image = n > 4 && (strcasecmp(from_id + n - 4, ".IMG") == 0 ||
+			      strcasecmp(from_id + n - 4, ".ISO") == 0);
 	int64_t size;
 	if (strncmp(from_id, "builtin", 7) == 0 || strncmp(to_id, "builtin", 7) == 0)
 		return DM_ERR_READONLY;
@@ -934,8 +990,8 @@ int diskmgr_move(const char *from_id, const char *to_id)
 	if (err)
 		return err;
 	if (!image && (!strchr(from_id, '/') || !strchr(to_id, '/')))
-		return DM_ERR_ARG;      /* (floppy and hdd themselves stay) */
-	if (under(from, DM_DIR_FLOPPY) != under(to, DM_DIR_FLOPPY))
+		return DM_ERR_ARG;      /* (floppy, hdd and cdrom themselves stay) */
+	if (diskmgr_path_kind(from) != diskmgr_path_kind(to))
 		return DM_ERR_CROSS;
 	if (image) {
 		if (file_size(from, &size) != 0) {
@@ -1008,7 +1064,8 @@ static int nvs_save(int drive, const char *value /* NULL: forget */)
 		nvs_close(h);
 	}
 	if (err != ESP_OK)
-		ESP_LOGE(TAG, "%c: the choice is not stored: %s", 'A' + drive, esp_err_to_name(err));
+		ESP_LOGE(TAG, "%s the choice is not stored: %s", diskmgr_drive_label(drive),
+			 esp_err_to_name(err));
 	return err == ESP_OK ? 0 : -1;
 }
 
@@ -1056,6 +1113,8 @@ static int usable(int drive, const char *path)
 		return 0;
 	if (drive < DM_C)
 		return diskmgr_floppy_size(size);
+	if (drive == DM_CDROM)
+		return diskmgr_cd_size(size);
 	return size >= 512 * 1008 && size <= DM_IMAGE_MAX;
 }
 
@@ -1063,15 +1122,20 @@ void diskmgr_boot_config(void *pcconfig)
 {
 	PCConfig *conf = pcconfig;
 	for (int i = 0; i < DM_NDRIVES; i++) {
-		const char **slot = i < DM_C ? &conf->fdd[i] : &conf->disks[i - DM_C];
+		/* C: and D: are hda and hdb; the CD-ROM drive is where hdc would be */
+		int ide = i == DM_CDROM ? DM_CD_IDE_INDEX : i - DM_C;
+		const char **slot = i < DM_C ? &conf->fdd[i] : &conf->disks[ide];
 		const char *ini = *slot ? *slot : "";
 		char stored[DM_PATH_MAX];
 
 		if (i >= DM_C && ini[0] &&
-		    (conf->iscd[i - DM_C] || strcmp(ini, "/dev/mmcblk0") == 0)) {
-			/* a CD-ROM or the raw card from the ini file: left alone */
+		    ((i == DM_CDROM) != !!conf->iscd[ide] || strcmp(ini, "/dev/mmcblk0") == 0)) {
+			/* a CD-ROM where we have a hard disk, a hard disk (hdc) where we
+			   have the CD-ROM, or the raw card, from the ini file: left alone */
 			dm_fixed[i] = 1;
 			strlcpy(dm_cur[i], ini, DM_PATH_MAX);
+			ESP_LOGI(TAG, "%s %s (tiny386.ini, not changed from here)",
+				 diskmgr_drive_label(i), ini);
 			continue;
 		}
 		strlcpy(dm_ini[i], ini, DM_PATH_MAX);
@@ -1082,17 +1146,20 @@ void diskmgr_boot_config(void *pcconfig)
 			else if (usable(i, stored))
 				strlcpy(dm_cur[i], stored, DM_PATH_MAX);
 			else
-				ESP_LOGW(TAG, "%c: stored image %s is missing, using the ini file's",
-					 'A' + i, stored);
+				ESP_LOGW(TAG, "%s stored image %s is missing, using the ini file's",
+					 diskmgr_drive_label(i), stored);
 		}
 		if (dm_cur[i][0] && !usable(i, dm_cur[i])) {
 			/* (the emulator would stop on a missing file) */
-			ESP_LOGW(TAG, "%c: %s is missing or not an image, drive left empty",
-				 'A' + i, dm_cur[i]);
+			ESP_LOGW(TAG, "%s %s is missing or not an image, drive left empty",
+				 diskmgr_drive_label(i), dm_cur[i]);
 			dm_cur[i][0] = 0;
 		}
 		*slot = dm_cur[i][0] ? dm_cur[i] : NULL;
-		ESP_LOGI(TAG, "%c: %s", 'A' + i, dm_cur[i][0] ? dm_cur[i] : "(empty)");
+		/* the CD-ROM drive is there with or without a disc (pc.c) */
+		if (i == DM_CDROM)
+			conf->iscd[ide] = 1;
+		ESP_LOGI(TAG, "%s %s", diskmgr_drive_label(i), dm_cur[i][0] ? dm_cur[i] : "(empty)");
 	}
 }
 
@@ -1112,9 +1179,12 @@ static int check_attach(int drive, const char *path)
 	int64_t size;
 	if (file_size(path, &size) != 0)
 		return DM_ERR_NOTFOUND;
-	if (image_kind(path, size) != (drive < DM_C ? DM_FLOPPY : DM_HD))
+	/* (the ini file's CD image may lie anywhere: "back to tiny386.ini") */
+	if (image_kind(path, size) != diskmgr_drive_kind(drive) &&
+	    !(drive == DM_CDROM && strcasecmp(path, dm_ini[drive]) == 0))
 		return DM_ERR_KIND;
-	if (drive < DM_C ? !diskmgr_floppy_size(size) : size < 512 * 1008)
+	if (drive < DM_C ? !diskmgr_floppy_size(size) :
+	    drive == DM_CDROM ? !diskmgr_cd_size(size) : size < 512 * 1008)
 		return DM_ERR_KIND;
 	if (size > DM_IMAGE_MAX)
 		return DM_ERR_TOOBIG;
@@ -1148,6 +1218,12 @@ static int exec_set(int drive, const char *path, int save)
 			path = NULL;
 		}
 		strlcpy(dm_cur[drive], path ? path : "", DM_PATH_MAX);
+	} else if (!err && drive == DM_CDROM) {
+		/* another disc, or none: the guest sees a changed medium, no reset */
+		if (pc_change_cd(dm_pc, DM_CD_IDE_INDEX, path) != 0)
+			err = DM_ERR_OPEN;   /* the drive is as it was */
+		else
+			strlcpy(dm_cur[drive], path ? path : "", DM_PATH_MAX);
 	} else if (!err) {
 		if (pc_change_hd(dm_pc, drive - DM_C, path) != 0) {
 			err = DM_ERR_OPEN;   /* the drive is as it was */
@@ -1158,7 +1234,8 @@ static int exec_set(int drive, const char *path, int save)
 	}
 	xSemaphoreGive(dm_lock);
 	if (!err || (drive < DM_C && err == DM_ERR_OPEN)) {
-		ESP_LOGI(TAG, "%c: %s", 'A' + drive, dm_cur[drive][0] ? dm_cur[drive] : "(empty)");
+		ESP_LOGI(TAG, "%s %s", diskmgr_drive_label(drive),
+			 dm_cur[drive][0] ? dm_cur[drive] : "(empty)");
 		if (save && nvs_save(drive, dm_cur[drive][0] ? dm_cur[drive] : "-") != 0 && !err)
 			err = DM_ERR_NOTSAVED;
 	}

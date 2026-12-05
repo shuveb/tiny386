@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -34,6 +34,9 @@ const partsData = new Uint32Array(PARTS_SIZE / 4);
 for (let i = 0; i < partsData.length; i++) partsData[i] = i;
 writeFileSync(PARTS_FILE, partsData);
 const PARTS_SHA = createHash("sha256").update(partsData).digest("hex");
+// the same bytes under a CD image's name
+const PARTS_ISO = join(TMP, "bigdisc.iso");
+linkSync(PARTS_FILE, PARTS_ISO);
 const HUGE_FILE = join(TMP, "huge.img");
 writeFileSync(HUGE_FILE, "");
 truncateSync(HUGE_FILE, 5 * 1024 * 1024 * 1024);
@@ -1106,6 +1109,282 @@ try {
   check((await post({ volume: -1 }))[0] === 400 && (await post({ gfx_fps: 31 }))[0] === 400, "numbers outside their ends are refused (400)");
   check((await post({ scale: 1 }))[0] === 400 && (await post({ scale: null }))[0] === 400, "a number or null for a choice is refused (400)");
 
+  // ---- CD-ROM ----------------------------------------------------------------
+  step = "cdrom";
+  console.log("CD-ROM");
+  await mock("reset=1");
+  const json = async (method, path, body) => {
+    const res = await fetch(BASE + path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+    return [res.status, await res.json().catch(() => ({}))];
+  };
+  const cdDrive = () => page.getByTestId("drive-e");
+  await page.goto(BASE + "/#/drives");
+  await expect(cdDrive().getByText("CD-ROM", { exact: true }), "a fifth drive, called CD-ROM");
+  check((await cdDrive().getByText("E:").count()) === 0, "the CD-ROM drive is not called E:");
+  await expect(cdDrive().getByText("No disc in the drive"), "the CD-ROM drive is empty at the start");
+  await expect(page.getByText(/floppies and CDs change live, without a reset/), "the page says a CD change needs no reset");
+  let st0 = await boardState();
+  check(st0.drives.e.kind === "cd" && st0.drives.a.kind === "floppy" && st0.drives.c.kind === "hd", "state: every drive has its kind");
+  check(st0.images.some((im) => im.id === "cdrom/GAMES/QUAKE.ISO" && im.kind === "cd" && im.dir === "cdrom"), "state: a CD image has kind cd and dir cdrom");
+  check(st0.folders.includes("cdrom/GAMES"), "state: a folder under cdrom is listed");
+
+  // Insert: only CD images are offered, and nothing is asked (no reset).
+  resets = (await mock("")).resets;
+  await cdDrive().getByRole("button", { name: "Insert…" }).click();
+  await expect(dialog().getByText("CD image for the CD-ROM drive"), "CD picker opens");
+  await expect(dialog().getByText(/The disc is changed while the PC runs: no reset/), "CD picker says the change needs no reset");
+  await expect(dialog().getByText("FD14LIVE.ISO"), "CD picker lists a CD image");
+  await expect(dialog().getByText("SD CD-ROM · GAMES"), "CD picker says which folder a CD image is in");
+  check((await dialog().getByText("GAMES.IMG").count()) === 0 && (await dialog().getByText("DOS622.IMG").count()) === 0, "CD picker lists no floppy or hard disk image");
+  await shot(page, "30-cd-picker");
+  await dialog().getByText("QUAKE.ISO").click();
+  await expect(cdDrive().getByText("QUAKE.ISO"), "the CD-ROM drive now holds QUAKE.ISO");
+  await expect(page.getByText("QUAKE.ISO is in the CD-ROM drive"), "insert: said in a toast");
+  check((await alertDialog().count()) === 0, "a CD change asks nothing");
+  check((await mock("")).resets === resets, "a CD change does not reset the PC");
+  st0 = await boardState();
+  check(st0.drives.e.image === "cdrom/GAMES/QUAKE.ISO" && st0.drives.e.path === "/sdcard/CDROM/GAMES/QUAKE.ISO", `state: drive e holds the image (${st0.drives.e.path})`);
+  check(st0.images.find((im) => im.id === "cdrom/GAMES/QUAKE.ISO").in_use === "e", 'state: the image is in_use "e"');
+  await shot(page, "31-cd-drive");
+
+  // The floppy and hard disk pickers do not offer CD images; the API refuses the wrong kind.
+  await page.getByTestId("drive-b").getByRole("button", { name: "Insert…" }).click();
+  await expect(dialog().getByText("DOS622.IMG"), "floppy picker open");
+  check((await dialog().getByText(".ISO").count()) === 0, "floppy picker lists no CD image");
+  await page.keyboard.press("Escape");
+  let rr = await json("PUT", "/api/drive/e", { image: "hdd/GAMES.IMG" });
+  check(rr[0] === 400 && /not a CD image/.test(rr[1].error), `a hard disk image in the CD-ROM drive is refused (400: ${rr[1].error})`);
+  rr = await json("PUT", "/api/drive/e", { image: "floppy/DOS622.IMG" });
+  check(rr[0] === 400, "a floppy image in the CD-ROM drive is refused (400)");
+  rr = await json("PUT", "/api/drive/c", { image: "cdrom/FD14LIVE.ISO" });
+  check(rr[0] === 400, "a CD image in C: is refused (400)");
+  rr = await json("PUT", "/api/drive/a", { image: "cdrom/FD14LIVE.ISO" });
+  check(rr[0] === 400, "a CD image in A: is refused (400)");
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/NONE.ISO" });
+  check(rr[0] === 404, "an image that is not there is refused (404)");
+  check((await mock("")).resets === resets, "none of that reset the PC");
+
+  // An image in the CD-ROM drive is held: no delete, download, move or overwrite.
+  rr = await json("DELETE", "/api/images/cdrom/GAMES/QUAKE.ISO");
+  check(rr[0] === 409, "a CD image in the drive cannot be deleted (409)");
+  rr = await json("GET", "/api/images/cdrom/GAMES/QUAKE.ISO");
+  check(rr[0] === 409, "nor downloaded (409)");
+  rr = await json("POST", "/api/move", { from: "cdrom/GAMES/QUAKE.ISO", to: "cdrom/QUAKE.ISO" });
+  check(rr[0] === 409, "nor moved (409)");
+  rr = await json("POST", "/api/move", { from: "cdrom/GAMES", to: "cdrom/PLAY" });
+  check(rr[0] === 409, "nor the folder it is in (409)");
+  rr = await direct("PUT", "/api/images/cdrom/GAMES/QUAKE.ISO?overwrite=1", 40960);
+  check(rr[0] === 409 && !rr[1].code, "nor overwritten (409 without a code)");
+  await page.goto(BASE + "/#/images/cdrom/GAMES");
+  await expect(row("cdrom/GAMES/QUAKE.ISO").getByText("in CD-ROM", { exact: true }).last(), "Images: the badge says the image is in the CD-ROM drive");
+  check(await row("cdrom/GAMES/QUAKE.ISO").getByRole("button", { name: /Delete/ }).isDisabled(), "Images: it cannot be deleted there");
+  check(await row("cdrom/GAMES/QUAKE.ISO").getByRole("button", { name: /Rename/ }).isDisabled(), "Images: nor renamed");
+  check(await row("cdrom/GAMES/QUAKE.ISO").getByRole("button", { name: /Download/ }).isDisabled(), "Images: nor downloaded");
+  check(await box("QUAKE.ISO").isDisabled(), "Images: nor selected");
+  await goTop("cdrom");
+  check(await folderRow("cdrom/GAMES").getByRole("button", { name: "Delete GAMES" }).isDisabled(), "Images: the folder it is in cannot be deleted");
+
+  // Eject: live as well. Defaults empty the drive too.
+  await page.goto(BASE + "/#/drives");
+  await cdDrive().getByRole("button", { name: "Eject" }).click();
+  await expect(cdDrive().getByText("No disc in the drive"), "eject: the CD-ROM drive is empty");
+  await expect(page.getByText("CD ejected"), "eject: said in a toast");
+  check((await mock("")).resets === resets && (await boardState()).drives.e.image === null, "eject: no reset, and the state has no image in e");
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/DRIVERS.ISO" });
+  check(rr[0] === 200, "a disc put in through the API");
+  await expect(cdDrive().getByText("DRIVERS.ISO"), "the page follows it");
+  await page.getByRole("button", { name: "Back to ini defaults" }).click();
+  await alertDialog().getByRole("button", { name: "Use defaults and reset" }).click();
+  await expect(cdDrive().getByText("No disc in the drive"), "defaults: the CD-ROM drive is empty again");
+  // A drive the ini file uses for something else cannot be changed.
+  await mock("fixed=e");
+  await expect(cdDrive().getByTestId("drive-fixed"), "a fixed CD-ROM drive says so and offers no change");
+  rr = await json("PUT", "/api/drive/e", { image: "cdrom/DRIVERS.ISO" });
+  check(rr[0] === 400, "a fixed CD-ROM drive refuses a change (400)");
+  await mock("fixed=");
+  await expect(cdDrive().getByRole("button", { name: "Insert…" }), "not fixed any more: Insert is back");
+
+  // Images: the CD-ROM list.
+  await page.getByRole("link", { name: "Images", exact: true }).click();
+  await expect(page.getByTestId("top-cdrom").getByText("3", { exact: true }), "the CD-ROM tab counts its images, the one in a folder too");
+  await goTop("cdrom");
+  check(page.url().endsWith("#/images/cdrom"), "the CD-ROM list is in the URL hash");
+  await expect(row("cdrom/FD14LIVE.ISO").getByText("394 MB"), "a CD image is listed with its size");
+  await expect(folderRow("cdrom/GAMES").getByText("1 image"), "a folder of CD images is listed");
+  check((await row("cdrom/FD14LIVE.ISO").getByRole("link", { name: /Browse/ }).count()) === 0, "no Browse for a CD image");
+  check((await row("cdrom/FD14LIVE.ISO").locator('a[href^="#/browse"]').count()) === 0, "nor is its name a link into it");
+  check((await row("cdrom/FD14LIVE.ISO").getByRole("link", { name: /Download/ }).count()) === 1, "a CD image has its download link");
+  check(!(await page.getByRole("button", { name: "New folder" }).isDisabled()), "folders can be made under CD-ROM");
+  await shot(page, "32-cd-images");
+  for (const [what, m, path] of [
+    ["list", "GET", "/api/fs/cdrom/FD14LIVE.ISO?path=/"],
+    ["file download", "GET", "/api/file/cdrom/FD14LIVE.ISO?path=/README.TXT"],
+    ["file upload", "PUT", "/api/file/cdrom/FD14LIVE.ISO?path=/NEW.TXT"],
+    ["file delete", "DELETE", "/api/file/cdrom/FD14LIVE.ISO?path=/README.TXT"],
+    ["mkdir", "POST", "/api/mkdir/cdrom/FD14LIVE.ISO?path=/NEW"],
+    ["rename", "POST", "/api/rename/cdrom/FD14LIVE.ISO?path=/A&to=/B"],
+  ]) {
+    rr = await direct(m, path, m === "PUT" ? 10 : 0);
+    check(rr[0] === 400 && rr[1].error === "CD images cannot be looked into", `inside a CD image: ${what} is refused (400: ${rr[1].error})`);
+  }
+  // The Browse page does not offer CD images either.
+  await page.getByRole("link", { name: "Browse", exact: true }).click();
+  await page.locator("#browse-image").waitFor();
+  const browseOptions = await page.locator("#browse-image option").allTextContents();
+  check(browseOptions.some((t) => t.includes("GAMES.IMG")) && !browseOptions.some((t) => t.includes(".ISO")), "Browse: the list of images has no CD image");
+  await page.goto(BASE + "/#/images/cdrom");
+  await expect(row("cdrom/FD14LIVE.ISO"), "back on the CD-ROM list");
+
+  // Upload: a .iso file is taken for a CD image, whatever its size and wherever the page is.
+  const SECTOR = 2048;
+  await goTop("floppy");
+  await chooseImages(img("my game.iso", 1474560));
+  check((await kindSelect().inputValue()) === "cdrom", "a .iso file is taken for a CD image, also at a floppy's size and among the floppies");
+  check((await nameInput().inputValue()) === "MYGAME.ISO", `the proposed name ends in .ISO (${await nameInput().inputValue()})`);
+  await expect(queue().getByText("1.41 MB → CD-ROM"), "it goes to the CD images");
+  await expect(dialog().getByText(/CD images:\s+plain \.ISO files/), "the dialog says what a CD image is");
+  // another kind chosen: the name ends as that kind's do, and back
+  await kindSelect().selectOption("floppy");
+  check((await nameInput().inputValue()) === "MYGAME.IMG", "kind changed to floppy: the name ends in .IMG");
+  await kindSelect().selectOption("cdrom");
+  check((await nameInput().inputValue()) === "MYGAME.ISO", "kind changed back to CD-ROM: the name ends in .ISO");
+  await nameInput().fill("MYGAME.IMG");
+  await expect(dialog().getByTestId("upload-problem").getByText("CD image names end in .ISO"), "a CD image called .IMG is refused");
+  check(await uploadButton().isDisabled(), "upload disabled for a CD image not ending in .ISO");
+  await nameInput().fill("mygame");
+  await expect(dialog().getByText("Stored as MYGAME.ISO"), "default extension .ISO is added");
+  await uploadButton().click();
+  await gone(dialog(), "CD image uploaded: dialog closed");
+  await expect(page.getByText("MYGAME.ISO uploaded (1.41 MB)"), "CD image uploaded: said in a toast");
+  check(requests.some((q) => q === `PUT ${BASE}/api/images/cdrom/MYGAME.ISO`), "the upload went to /api/images/cdrom/MYGAME.ISO");
+  st0 = await boardState();
+  check(st0.images.some((im) => im.id === "cdrom/MYGAME.ISO" && im.kind === "cd" && im.size === 1474560), "the uploaded CD image is in the state, kind cd");
+
+  // In a folder of CD images: files go into it, also one with another name; *.img stays what its size says.
+  await page.goto(BASE + "/#/images/cdrom/GAMES");
+  await expect(row("cdrom/GAMES/QUAKE.ISO"), "in the folder of CD images");
+  await chooseImages([img("disc one.bin", 100 * SECTOR), img("boot.img", 1474560), img("two.ISO", 17 * SECTOR)]);
+  const cdKinds = await queue().locator("select").evaluateAll((els) => els.map((e) => e.value));
+  check(cdKinds.join() === "cdrom,floppy,cdrom", `in a CD folder: kinds proposed (${cdKinds.join(" ")})`);
+  check((await nameInput(0).inputValue()) === "DISCONE.ISO" && (await nameInput(1).inputValue()) === "BOOT.IMG", "names proposed per kind");
+  await expect(queue().getByText("→ CD-ROM / GAMES").first(), "CD images go into the folder shown");
+  await queue().getByRole("button", { name: "Do not upload boot.img" }).click();
+  await uploadButton().click();
+  await expect(row("cdrom/GAMES/DISCONE.ISO"), "uploaded into the folder", 15000);
+  await expect(row("cdrom/GAMES/TWO.ISO").getByText("34 KB"), "the smallest CD image (17 sectors) is taken");
+  await gone(dialog(), "both in: dialog closed");
+
+  // Bad sizes: said before sending, and refused by the board.
+  await chooseImages(img("ragged.iso", 100 * SECTOR + 512));
+  await expect(dialog().getByTestId("upload-problem").getByText(/not a whole number of 2048-byte sectors/), "CD image that is not whole sectors: size problem shown");
+  check(await uploadButton().isDisabled(), "upload disabled for a ragged CD image");
+  await closeDialog();
+  await chooseImages(img("tiny.iso", 16 * SECTOR));
+  await expect(dialog().getByTestId("upload-problem").getByText("Too small for a CD image (34 KB at least)."), "CD image under 17 sectors: size problem shown");
+  check(await uploadButton().isDisabled(), "upload disabled for a CD image that is too small");
+  await closeDialog();
+  rr = await direct("PUT", "/api/images/cdrom/RAGGED.ISO", 100 * SECTOR + 512);
+  check(rr[0] === 400 && rr[1].error === "Not the size of a CD image", `the board refuses a ragged CD image (400: ${rr[1].error})`);
+  rr = await direct("PUT", "/api/images/cdrom/TINY.ISO", 16 * SECTOR);
+  check(rr[0] === 400 && rr[1].error === "Not the size of a CD image", "and one of 16 sectors (400)");
+  rr = await direct("PUT", "/api/images/cdrom/OK17.ISO", 17 * SECTOR);
+  check(rr[0] === 200, "17 sectors are taken (200)");
+  // Bad extensions for the top folder.
+  rr = await direct("PUT", "/api/images/cdrom/WRONG.IMG", 17 * SECTOR);
+  check(rr[0] === 400 && /\.ISO/.test(rr[1].error), `a .IMG name under cdrom is refused (400: ${rr[1].error})`);
+  rr = await direct("PUT", "/api/images/hdd/WRONG.ISO", 2064384);
+  check(rr[0] === 400 && /\.IMG/.test(rr[1].error), "a .ISO name under hdd is refused (400)");
+  rr = await direct("PUT", "/api/images/floppy/WRONG.ISO", 1474560);
+  check(rr[0] === 400, "a .ISO name under floppy is refused (400)");
+  rr = await direct("PUT", "/api/images/cdrom/NOFOLDER/A.ISO", 17 * SECTOR);
+  check(rr[0] === 404, "an upload into a folder that is not there is refused (404)");
+  rr = await direct("PUT", "/api/images/cdrom/OK17.ISO", 17 * SECTOR);
+  check(rr[0] === 409 && rr[1].code === "exists", 'a CD image name that exists: 409 with code "exists"');
+  rr = await direct("PUT", "/api/images/cdrom/OK17.ISO?overwrite=1", 18 * SECTOR);
+  check(rr[0] === 200, "and replaced with ?overwrite=1");
+  rr = await json("POST", "/api/images", { name: "NEW.IMG", size_mb: 32, kind: "empty", folder: "cdrom" });
+  check(rr[0] === 400, "no hard disk image is made under cdrom (400)");
+  // A FAT32 card stops CD images at 4 GB, as it does hard disk images.
+  await mock("fs=fat32");
+  rr = await direct("PUT", `/api/images/cdrom/BIG.ISO?offset=0&total=${5 * 1024 * 1024 * 1024}`, SECTOR);
+  check(rr[0] === 413, "FAT32 card: a 5 GB CD image is refused (413)");
+  await mock("fs=exfat");
+  // In parts, as hard disk images go.
+  rr = await direct("PUT", `/api/images/cdrom/PARTS.ISO?offset=0&total=${40 * SECTOR}`, 30 * SECTOR);
+  check(rr[0] === 200 && rr[1].received === 30 * SECTOR, "a CD image in parts: the first part is taken");
+  rr = await direct("PUT", `/api/images/cdrom/PARTS.ISO?offset=${30 * SECTOR}&total=${40 * SECTOR}`, 10 * SECTOR);
+  check(rr[0] === 200 && (await hasImage("cdrom/PARTS.ISO")), "and the last part puts the image in place");
+  // The page sends a CD image over 64 MB in parts.
+  const beforeCd = requests.length;
+  await goTop("cdrom");
+  await chooseImages(PARTS_ISO);
+  check((await kindSelect().inputValue()) === "cdrom", "65 MB .iso file is taken for a CD image");
+  await uploadButton().click();
+  await expect(row("cdrom/BIGDISC.ISO").getByText("65 MB"), "65 MB CD image uploaded", 30000);
+  const cdParts = requests.slice(beforeCd).filter((q) => q.startsWith(`PUT ${BASE}/api/images/cdrom/BIGDISC.ISO?offset=`));
+  check(cdParts.length === 3, `it went in three parts (${cdParts.length})`);
+  check((await mock("")).last.sha256 === PARTS_SHA, "and arrived whole (SHA-256)");
+
+  // Rename: the name ends in .ISO.
+  await row("cdrom/DRIVERS.ISO").getByRole("button", { name: "Rename DRIVERS.ISO" }).click();
+  await expect(dialog().getByText(/An 8\.3 name ending in \.ISO/), "rename: says the name ends in .ISO");
+  await dialog().locator("#name-field").fill("DRV.IMG");
+  await expect(dialog().getByText("CD image names end in .ISO"), "rename: .IMG is refused for a CD image");
+  await dialog().locator("#name-field").fill("drv");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(row("cdrom/DRV.ISO"), "renamed: .ISO was added to the name");
+  rr = await json("POST", "/api/move", { from: "cdrom/DRV.ISO", to: "cdrom/DRV.IMG" });
+  check(rr[0] === 400, "the API refuses a CD image renamed to .IMG (400)");
+  rr = await json("POST", "/api/move", { from: "cdrom/DRV.ISO", to: "hdd/DRV.IMG" });
+  check(rr[0] === 400, "a CD image does not move to hdd (400)");
+  rr = await json("POST", "/api/move", { from: "hdd/WORK.IMG", to: "cdrom/WORK.ISO" });
+  check(rr[0] === 400, "nor a hard disk image to cdrom (400)");
+  rr = await json("POST", "/api/move", { from: "cdrom/GAMES", to: "floppy/GAMES" });
+  check(rr[0] === 400, "nor a folder of CD images to floppy (400)");
+
+  // New folder under CD-ROM, move into it (several things at once), delete.
+  await page.getByRole("button", { name: "New folder" }).click();
+  await expect(dialog().getByText("CD-ROM", { exact: true }), "new folder: says it goes under CD-ROM");
+  await dialog().locator("#name-field").fill("tools");
+  await dialog().getByRole("button", { name: "Make folder" }).click();
+  await expect(folderRow("cdrom/TOOLS").getByText("empty"), "new folder under CD-ROM is listed");
+  check((await boardState()).folders.includes("cdrom/TOOLS"), "and is in the state as cdrom/TOOLS");
+  await box("DRV.ISO").check();
+  await box("MYGAME.ISO").check();
+  await page.getByTestId("selection").getByRole("button", { name: "Move to…" }).click();
+  await expect(dialog().getByTestId("move-target").getByText("CD-ROM", { exact: true }), "move: the walk starts at CD-ROM");
+  await dialog().getByTestId("move-picker").getByRole("button", { name: "TOOLS" }).click();
+  await dialog().getByRole("button", { name: "Move here" }).click();
+  await expect(page.getByText("2 items moved to CD-ROM / TOOLS"), "two CD images moved into the folder");
+  await expect(folderRow("cdrom/TOOLS").getByText("2 images"), "the folder now holds two images");
+  check((await hasImage("cdrom/TOOLS/DRV.ISO")) && (await hasImage("cdrom/TOOLS/MYGAME.ISO")), "both are in the state under cdrom/TOOLS");
+  await folderRow("cdrom/TOOLS").getByRole("button", { name: "Rename TOOLS" }).click();
+  await dialog().locator("#name-field").fill("util");
+  await dialog().getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(folderRow("cdrom/UTIL"), "the folder of CD images is renamed");
+  await folderRow("cdrom/UTIL").getByRole("link").click();
+  await expect(row("cdrom/UTIL/DRV.ISO"), "its images came with it");
+  await row("cdrom/UTIL/DRV.ISO").getByRole("button", { name: /Delete/ }).click();
+  await expect(alertDialog().getByText(/The CD image \(18 MB\) is deleted/), "delete: says it is a CD image");
+  await alertDialog().getByRole("button", { name: "Delete" }).click();
+  await gone(row("cdrom/UTIL/DRV.ISO"), "CD image deleted");
+  await goTop("cdrom");
+  await folderRow("cdrom/UTIL").getByRole("button", { name: "Delete UTIL" }).click();
+  await expect(alertDialog().getByText(/with the 1 image in it/), "delete folder: says what is in it");
+  await alertDialog().getByRole("button", { name: "Delete everything" }).click();
+  await gone(folderRow("cdrom/UTIL"), "the folder of CD images is deleted with its image");
+  check(!(await hasImage("cdrom/UTIL/MYGAME.ISO")), "and the image in it is gone from the state");
+
+  // Nothing there: the hint says where CD images come from.
+  for (const im of (await boardState()).images.filter((x) => x.dir === "cdrom")) await json("DELETE", `/api/images/${im.id}`);
+  await json("DELETE", "/api/folders/cdrom/GAMES");
+  await expect(page.getByTestId("no-images").getByText("No CD images. Put .ISO files in CDROM on the SD card, or upload them here."), "empty CD-ROM list: says where CD images come from");
+  await page.goto(BASE + "/#/drives");
+  await cdDrive().getByRole("button", { name: "Insert…" }).click();
+  await expect(dialog().getByText(/No free CD image\. Put \.ISO files in CDROM on the SD card/), "empty CD picker: the same hint");
+  await page.keyboard.press("Escape");
+  await mock("reset=1");
+
   // ---- Phone width and dark mode ---------------------------------------------
   step = "phone/dark";
   console.log("Phone width, dark mode");
@@ -1118,6 +1397,7 @@ try {
   for (const [hash, name, probe] of [
     ["#/drives", "20-phone-drives", "drive-a"],
     ["#/images/hdd", "21-phone-images", "image-hdd/GAMES.IMG"],
+    ["#/images/cdrom", "21b-phone-cd-images", "image-cdrom/FD14LIVE.ISO"],
     ["#/browse/hdd/GAMES.IMG/GAMES", "22-phone-browse", "entry-KEEN"],
     ["#/settings", "24-phone-settings", "setting-scale"],
   ]) {

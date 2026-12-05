@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  CircleAlert, CircleCheck, CornerLeftUp, Download, Folder, FolderInput, FolderOpen, FolderPlus, HardDrive, Pencil,
+  CircleAlert, CircleCheck, CornerLeftUp, Disc3, Download, Folder, FolderInput, FolderOpen, FolderPlus, HardDrive, Pencil,
   Plus, Save, Trash2, Upload as UploadIcon, X,
 } from "lucide-react";
 import { api, urls, type DiskImage, type FolderId, type Job } from "@/lib/api";
@@ -11,8 +11,8 @@ import {
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { formatSize, percent } from "@/lib/format";
-import { FS_LABEL, FS_UNKNOWN, MB } from "@/lib/labels";
-import { asImageName, folderNameError, imageNameError } from "@/lib/names";
+import { FS_LABEL, FS_UNKNOWN, KIND_LABEL, KIND_WORD, MB, driveName, driveTag, heldIn } from "@/lib/labels";
+import { asImageName, folderNameError, imageExt, imageNameError } from "@/lib/names";
 import { browseHref, imagesHref } from "@/lib/route";
 import { toast, toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -114,6 +114,10 @@ function WhatFits({ sizesMb }: { sizesMb: number[] }) {
         )}
         <li>
           The emulated drive takes uploaded images up to {l.drive}; partition those yourself with FDISK in the PC.
+        </li>
+        <li>
+          CD images are plain .ISO files (2048-byte sectors), up to the same sizes. BIN/CUE images and discs with
+          audio tracks do not work.
         </li>
       </ul>
     </details>
@@ -398,12 +402,14 @@ function UnreadableCard({ error }: { error: string | null }) {
 const TOPS = [
   { id: "floppy", label: "Floppy", icon: Save },
   { id: "hdd", label: "Hard disk", icon: HardDrive },
+  { id: "cdrom", label: "CD-ROM", icon: Disc3 },
   { id: "builtin", label: "Built-in", icon: CircleCheck },
 ] as const;
 
 const parentOf = (id: string) => id.slice(0, id.lastIndexOf("/"));
 const lastOf = (id: string) => id.slice(id.lastIndexOf("/") + 1);
 const plural = (n: number, one: string, many = one + "s") => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+const KIND_ICON = { floppy: Save, hd: HardDrive, cd: Disc3 } as const;
 
 /** What is asked for with a name: a new folder, or another name for a folder or an image. */
 type Naming = { what: "new" } | { what: "folder"; id: FolderId } | { what: "image"; im: DiskImage };
@@ -458,13 +464,13 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
     im.builtin
       ? "Built-in images cannot be changed"
       : im.in_use
-        ? `Attached to ${im.in_use.toUpperCase()}: — detach it first`
+        ? `${heldIn(im.in_use)} first`
         : im.busy
           ? "Busy"
           : null;
   const lockedFolder = (f: FolderId) => {
     const held = inside(f).find((im) => im.in_use || im.busy);
-    return held ? (held.in_use ? `${held.name} in it is attached to ${held.in_use.toUpperCase()}:` : `${held.name} in it is busy`) : null;
+    return held ? (held.in_use ? `${held.name} in it is in ${driveName(held.in_use)}` : `${held.name} in it is busy`) : null;
   };
   const pickable = [...folders.filter((f) => !lockedFolder(f)), ...images.filter((im) => !lockedImage(im)).map((im) => im.id)];
   const chosen = pickable.filter((id) => picked.has(id));
@@ -493,7 +499,7 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
   const deleteImage = async (im: DiskImage) => {
     const ok = await confirm({
       title: `Delete ${im.name}?`,
-      description: `The ${im.kind === "hd" ? "hard disk" : "floppy"} image (${formatSize(im.size)}) is deleted from the SD card with everything in it. This cannot be undone.`,
+      description: `The ${KIND_WORD[im.kind]} image (${formatSize(im.size)}) is deleted from the SD card with everything in it. This cannot be undone.`,
       confirmText: "Delete",
       destructive: true,
     });
@@ -590,11 +596,13 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
 
   const deep = sub.length >= state.folder_depth;
   const noFolder = !onCard || !known
-    ? "Folders are made on the SD card, under Floppy or Hard disk"
+    ? "Folders are made on the SD card, under Floppy, Hard disk or CD-ROM"
     : deep
       ? `Folders go ${state.folder_depth} deep at most`
       : null;
   const colSpan = onCard ? 5 : 4;
+  /** how the name of the image being renamed must end */
+  const renameExt = imageExt(naming?.what === "image" ? naming.im.id : "");
   const allPicked = pickable.length > 0 && chosen.length === pickable.length;
 
   return (
@@ -698,7 +706,7 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
       )}
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="flex gap-1" role="tablist" aria-label="Kind of image">
+        <div className="flex flex-wrap gap-1" role="tablist" aria-label="Kind of image">
           {TOPS.map((t) => {
             const n = state.images.filter((im) => im.dir === t.id).length;
             return (
@@ -876,14 +884,17 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
               })}
               {images.map((im) => {
                 const locked = lockedImage(im);
+                const KindIcon = KIND_ICON[im.kind];
+                // A CD image cannot be looked into: its name is no link, and it has no Browse.
+                const browsable = im.kind !== "cd";
                 const noDownload = im.in_use
-                  ? `Attached to ${im.in_use.toUpperCase()}: — detach it to download it`
+                  ? `${heldIn(im.in_use)} to download it`
                   : im.busy
                     ? "Busy"
                     : null;
                 const badges = (
                   <>
-                    {im.in_use && <Badge>in {im.in_use.toUpperCase()}:</Badge>}
+                    {im.in_use && <Badge>in {driveTag(im.in_use)}</Badge>}
                     {im.busy && <Badge variant="warning">busy</Badge>}
                   </>
                 );
@@ -901,33 +912,38 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
                       </TableCell>
                     )}
                     <TableCell>
-                      <a href={browseHref(im.id)} className="flex items-center gap-2 font-mono font-medium hover:underline">
-                        {im.kind === "hd" ? (
-                          <HardDrive className="size-4 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <Save className="size-4 shrink-0 text-muted-foreground" />
-                        )}
-                        {im.name}
-                      </a>
+                      {browsable ? (
+                        <a href={browseHref(im.id)} className="flex items-center gap-2 font-mono font-medium hover:underline">
+                          <KindIcon className="size-4 shrink-0 text-muted-foreground" />
+                          {im.name}
+                        </a>
+                      ) : (
+                        <span className="flex items-center gap-2 font-mono font-medium">
+                          <KindIcon className="size-4 shrink-0 text-muted-foreground" />
+                          {im.name}
+                        </span>
+                      )}
                       <div className="flex flex-wrap items-center gap-1 pl-6 text-xs text-muted-foreground sm:hidden">
-                        {builtin && <span>{im.kind === "hd" ? "Hard disk" : "Floppy"}</span>}
+                        {builtin && <span>{KIND_LABEL[im.kind]}</span>}
                         {badges}
                       </div>
                     </TableCell>
                     <TableCell className="whitespace-nowrap text-right tabular-nums">{formatSize(im.size)}</TableCell>
                     <TableCell className="hidden sm:table-cell">
                       <div className="flex flex-wrap items-center gap-1">
-                        {builtin && <span className="text-muted-foreground">{im.kind === "hd" ? "Hard disk" : "Floppy"}</span>}
+                        {builtin && <span className="text-muted-foreground">{KIND_LABEL[im.kind]}</span>}
                         {badges}
                       </div>
                     </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-0.5">
-                        <Button variant="ghost" size="icon" asChild title="Browse files">
-                          <a href={browseHref(im.id)} aria-label={`Browse ${im.name}`}>
-                            <FolderOpen />
-                          </a>
-                        </Button>
+                        {browsable && (
+                          <Button variant="ghost" size="icon" asChild title="Browse files">
+                            <a href={browseHref(im.id)} aria-label={`Browse ${im.name}`}>
+                              <FolderOpen />
+                            </a>
+                          </Button>
+                        )}
                         {noDownload ? (
                           <Button variant="ghost" size="icon" disabled title={noDownload} aria-label={`Download ${im.name}`}>
                             <Download />
@@ -970,7 +986,13 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
               {images.length === 0 && folders.length === 0 && (
                 <TableRow className="hover:bg-transparent">
                   <TableCell colSpan={colSpan} className="py-8 text-center text-muted-foreground" data-testid="no-images">
-                    {builtin || sd.present ? (sub.length ? "This folder is empty." : "No images.") : "No SD card: nothing here."}
+                    {!(builtin || sd.present)
+                      ? "No SD card: nothing here."
+                      : top === "cdrom"
+                        ? `${sub.length ? "This folder is empty." : "No CD images."} Put .ISO files in CDROM on the SD card, or upload them here.`
+                        : sub.length
+                          ? "This folder is empty."
+                          : "No images."}
                   </TableCell>
                 </TableRow>
               )}
@@ -1017,14 +1039,14 @@ export default function ImagesPage({ folder: asked }: { folder: string | null })
         description={
           naming?.what === "folder"
             ? "Up to 8 characters, no dot. The images in it stay in it."
-            : "An 8.3 name ending in .IMG. The content of the image does not change."
+            : `An 8.3 name ending in ${renameExt}. The content of the image does not change.`
         }
         initial={naming?.what === "folder" ? lastOf(naming.id) : naming?.what === "image" ? naming.im.name.toUpperCase() : ""}
         submitLabel="Rename"
         icon={<Pencil />}
-        finish={naming?.what === "image" ? asImageName : undefined}
+        finish={naming?.what === "image" ? (typed) => asImageName(typed, renameExt) : undefined}
         validate={(name) =>
-          (naming?.what === "image" ? imageNameError(name) : folderNameError(name)) ??
+          (naming?.what === "image" ? imageNameError(name, renameExt) : folderNameError(name)) ??
           (taken(name) ? `${name} already exists` : null)
         }
         onSubmit={async (name) => {

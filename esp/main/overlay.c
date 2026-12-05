@@ -366,7 +366,7 @@ static int confirm(const char *title, const char *l1, const char *l2)
 
 /*
  * The image picker goes through the card's folders.  A place is "" (the
- * top: the built-in images and what lies in FLOPPY or HDD itself) or a
+ * top: the built-in images and what lies in FLOPPY, HDD or CDROM itself) or a
  * folder's id ("hdd/DOS").  What it shows there, in pick_idx: the way out
  * (PICK_EMPTY at the top, PICK_UP in a folder), the folders (PICK_FOLDER +
  * their index), the images (their index).
@@ -384,7 +384,7 @@ static void pick_parent(const char *id, char *out /* DM_ID_MAX */)
 	if (slash)
 		*slash = 0;
 	if (!strchr(out, '/'))
-		out[0] = 0;     /* "floppy", "hdd", "builtin": the top */
+		out[0] = 0;     /* "floppy", "hdd", "cdrom", "builtin": the top */
 }
 
 static const char *pick_name(int i)
@@ -405,7 +405,7 @@ static void pick_sort(int *idx, int n)
 
 static int pick_fill(int kind, const char *where)
 {
-	const char *top = kind == DM_FLOPPY ? "floppy/" : "hdd/";
+	const char *top = kind == DM_FLOPPY ? "floppy/" : kind == DM_CD ? "cdrom/" : "hdd/";
 	char parent[DM_ID_MAX];
 	int n = 0, first;
 	pick_idx[n++] = where[0] ? PICK_UP : PICK_EMPTY;
@@ -433,7 +433,7 @@ static int pick_fill(int kind, const char *where)
 /* An image for a drive.  1: the drive was changed (a hard disk: the PC resets) */
 static int pick_image(int drive)
 {
-	int kind = drive < DM_C ? DM_FLOPPY : DM_HD;
+	int kind = diskmgr_drive_kind(drive);
 	int n, sel = 0, top = 0;
 	char cur[DM_PATH_MAX], title[40], text[DM_ID_MAX + 16], size[16];
 	char where[DM_ID_MAX] = "", from[DM_ID_MAX];
@@ -450,7 +450,10 @@ static int pick_image(int drive)
 		if (pick_idx[i] >= 0 && pick_idx[i] < PICK_FOLDER &&
 		    strcasecmp(ov_images[pick_idx[i]].path, cur) == 0)
 			sel = i;
-	snprintf(title, sizeof(title), "Image for drive %c:", 'A' + drive);
+	if (kind == DM_CD)
+		snprintf(title, sizeof(title), "Disc for the CD-ROM drive");
+	else
+		snprintf(title, sizeof(title), "Image for drive %c:", 'A' + drive);
 	for (;;) {
 		if (sel < top)
 			top = sel;
@@ -468,6 +471,7 @@ static int pick_image(int drive)
 			put(2, 3, C_TITLE, "Too many images or folders on the card: not all are listed");
 		} else {
 			put(2, 3, C_TITLE, kind == DM_FLOPPY ? "Built-in images, and FLOPPY on the SD card"
+			    : kind == DM_CD ? "CD images (.ISO) in CDROM on the SD card"
 			    : "Built-in images, and HDD on the SD card");
 		}
 		for (int r = 0; r < visible && top + r < n; r++) {
@@ -489,7 +493,9 @@ static int pick_image(int drive)
 			fmt_size(im->size, size, sizeof(size));
 			snprintf(text, sizeof(text), " %-14.14s %9s  %-8s", im->name, size,
 				 im->builtin ? "built-in" : "SD card");
-			if (im->in_use)
+			if (im->in_use == 'a' + DM_CDROM)
+				strlcat(text, "  in the drive", sizeof(text));
+			else if (im->in_use)
 				snprintf(text + strlen(text), sizeof(text) - strlen(text),
 					 "  in %c:", im->in_use - 32);
 			else if (im->busy)
@@ -501,7 +507,8 @@ static int pick_image(int drive)
 		if (n == 1 && where[0])
 			put(5, 4, C_DIM, "Nothing in this folder.");
 		else if (n == 1)
-			put(5, 4, C_DIM, drive < DM_C ? "No floppy images. Put them in FLOPPY on the SD card"
+			put(5, 4, C_DIM, kind == DM_FLOPPY ? "No floppy images. Put them in FLOPPY on the SD card"
+				: kind == DM_CD ? "No CD images. Put .ISO files in CDROM on the SD card"
 				: "No hard disk images. Put them in HDD on the SD card");
 		if (n > visible)
 			putf(ROWS - 3, 4, C_DIM, "%d of %d", sel + 1, n);
@@ -816,8 +823,9 @@ static void settings_dialog(void)
 /* 1: leave the menu */
 static int main_menu(PC *pc)
 {
-	enum { I_A, I_B, I_C, I_D, I_CREATE, I_FORMAT, I_SETTINGS, I_RESET, I_DEFAULTS, I_RESUME, I_N };
-	int rows[I_N] = { 2, 3, 4, 5 };
+	enum { I_A, I_B, I_C, I_D, I_CD, I_CREATE, I_FORMAT, I_SETTINGS, I_RESET, I_DEFAULTS, I_RESUME, I_N };
+	_Static_assert((int) I_CD == (int) DM_CDROM && (int) I_CREATE == (int) DM_NDRIVES, "the drives come first");
+	int rows[I_N] = { 2, 3, 4, 5, 6 };
 	static int sel;
 	char path[DM_PATH_MAX], text[COLS], ip[16], a[16], b[16];
 	uint64_t total, free_bytes;
@@ -826,7 +834,7 @@ static int main_menu(PC *pc)
 		/* "Format SD card" is there only for a card that cannot be read */
 		int sd_state = diskmgr_sd_state();
 		int can_format = sd_state == DM_SD_UNREADABLE;
-		for (int i = I_CREATE, row = 7; i < I_N; i++)
+		for (int i = I_CREATE, row = 8; i < I_N; i++)
 			rows[i] = i == I_FORMAT && !can_format ? -1 : row++;
 		if (rows[sel] < 0)
 			sel = I_CREATE;
@@ -834,7 +842,10 @@ static int main_menu(PC *pc)
 		for (int d = 0; d < DM_NDRIVES; d++) {
 			diskmgr_drive_path(d, path);
 			describe(path, text, sizeof(text));
-			line(rows[d], sel == d ? C_SEL : C_TEXT, " %c:  %s%s", 'A' + d, text,
+			/* (the CD-ROM drive has no letter of its own: DOS gives it
+			   the first one after the hard disks) */
+			line(rows[d], sel == d ? C_SEL : C_TEXT, " %-3s %s%s",
+			     d == DM_CDROM ? "CD:" : diskmgr_drive_label(d), text,
 			     diskmgr_drive_fixed(d) ? "  (tiny386.ini)" : "");
 		}
 		line(rows[I_CREATE], sel == I_CREATE ? C_SEL : C_TEXT, " Create hard disk image...");
@@ -845,39 +856,39 @@ static int main_menu(PC *pc)
 		line(rows[I_DEFAULTS], sel == I_DEFAULTS ? C_SEL : C_TEXT, " Back to the drives in tiny386.ini");
 		line(rows[I_RESUME], sel == I_RESUME ? C_SEL : C_TEXT, " Resume");
 		for (int c = 1; c < COLS - 1; c++) {
-			ov_ch[13][c] = 0xC4;
-			ov_col[13][c] = C_FRAME;
+			ov_ch[14][c] = 0xC4;
+			ov_col[14][c] = C_FRAME;
 		}
 #ifdef USE_ETH
 		eth_get_ip(ip);
 		if (eth_failed())
-			put(15, 3, C_DIM, "Web:     the network did not start (see the serial log)");
+			put(16, 3, C_DIM, "Web:     the network did not start (see the serial log)");
 		else if (ip[0] && web_running())
-			putf(15, 3, C_TEXT, "Web:     http://%s.local   or   http://%s", eth_hostname(), ip);
+			putf(16, 3, C_TEXT, "Web:     http://%s.local   or   http://%s", eth_hostname(), ip);
 		else if (ip[0])
-			putf(15, 3, C_DIM, "Web:     off (web = 0 in tiny386.ini, or it did not start)");
+			putf(16, 3, C_DIM, "Web:     off (web = 0 in tiny386.ini, or it did not start)");
 		else
-			putf(15, 3, C_DIM, "Web:     %s", eth_link_up() ? "waiting for an address"
+			putf(16, 3, C_DIM, "Web:     %s", eth_link_up() ? "waiting for an address"
 			     : "no network cable");
 #else
 		(void) ip;
 #endif
 		if (diskmgr_sd_present() && diskmgr_sd_error()[0]) {
-			put(16, 3, C_TEXT, "SD card: its FLOPPY and HDD folders could not be made");
+			put(17, 3, C_TEXT, "SD card: its FLOPPY, HDD and CDROM folders could not be made");
 		} else if (diskmgr_sd_present() && diskmgr_sd_space(&total, &free_bytes) == 0) {
 			fmt_size(free_bytes, a, sizeof(a));
 			fmt_size(total, b, sizeof(b));
-			putf(16, 3, C_TEXT, "SD card: %s free of %s, %s", a, b,
+			putf(17, 3, C_TEXT, "SD card: %s free of %s, %s", a, b,
 			     diskmgr_fs_name(diskmgr_sd_fs()));
 		} else if (diskmgr_sd_present()) {
-			put(16, 3, C_TEXT, "SD card: its free space could not be read");
+			put(17, 3, C_TEXT, "SD card: its free space could not be read");
 		} else if (sd_state == DM_SD_NONE) {
-			put(16, 3, C_DIM, "SD card: none (only the built-in images)");
+			put(17, 3, C_DIM, "SD card: none (only the built-in images)");
 		} else {
-			put(16, 3, C_TEXT, "SD card: cannot be read (it needs FAT32 or exFAT)");
+			put(17, 3, C_TEXT, "SD card: cannot be read (it needs FAT32 or exFAT)");
 		}
-		put(18, 3, C_DIM, "The PC is paused while this menu is open.");
-		put(19, 3, C_DIM, "Floppies change at once; changing a hard disk resets the PC.");
+		put(19, 3, C_DIM, "The PC is paused while this menu is open. Floppies and CDs");
+		put(20, 3, C_DIM, "change at once; changing a hard disk resets the PC.");
 		show();
 
 		int k = getkey(1000);
@@ -892,10 +903,10 @@ static int main_menu(PC *pc)
 		else if (k == K_ESC || k == K_F12)
 			return 1;
 		else if (k == K_ENTER || k == K_KPENTER) {
-			if (sel <= I_D) {
+			if (sel <= I_CD) {
 				if (diskmgr_drive_fixed(sel))
 					message("Drive", diskmgr_strerror(DM_ERR_FIXED), NULL);
-				else if (pick_image(sel) && sel >= DM_C)
+				else if (pick_image(sel) && diskmgr_drive_kind(sel) == DM_HD)
 					return 1;       /* the PC is resetting */
 			} else if (sel == I_CREATE) {
 				create_dialog();

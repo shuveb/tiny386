@@ -96,7 +96,7 @@ static esp_err_t send_dm_error(httpd_req_t *req, int err)
 		status = 409;
 		break;
 	case DM_ERR_NOTFOUND: case DM_ERR_NOFOLDER: status = 404; break;
-	case DM_ERR_KIND: case DM_ERR_FIXED: case DM_ERR_NAME: case DM_ERR_ARG:
+	case DM_ERR_KIND: case DM_ERR_FIXED: case DM_ERR_NAME: case DM_ERR_ARG: case DM_ERR_NOFS:
 	case DM_ERR_NOSD: case DM_ERR_READONLY: case DM_ERR_FOLDERNAME:
 	case DM_ERR_DEPTH: case DM_ERR_CROSS: case DM_ERR_FOLDERS: status = 400; break;
 	case DM_ERR_TOOBIG: case DM_ERR_FAT32CARD: status = 413; break;
@@ -256,6 +256,8 @@ static int json_get(const char *body, const char *key, char *out, size_t size)
 
 /* ---- state ---- */
 
+static const char *const kind_names[] = { "floppy", "hd", "cd" };   /* DM_FLOPPY, ... */
+
 static esp_err_t state_get(httpd_req_t *req)
 {
 	char path[DM_PATH_MAX], id[DM_ID_MAX], ip[16];
@@ -277,7 +279,8 @@ static esp_err_t state_get(httpd_req_t *req)
 			jstr(path);
 		else
 			jprintf("null");
-		jprintf(",\"fixed\":%s}", diskmgr_drive_fixed(i) ? "true" : "false");
+		jprintf(",\"fixed\":%s,\"kind\":\"%s\"}", diskmgr_drive_fixed(i) ? "true" : "false",
+			kind_names[diskmgr_drive_kind(i)]);
 	}
 	jprintf("},\"images\":[");
 	int cut = 0;
@@ -295,7 +298,7 @@ static esp_err_t state_get(httpd_req_t *req)
 		jstr(id);
 		jprintf(",\"dir\":\"%.*s\",\"kind\":\"%s\",\"size\":%lld,\"builtin\":%s,",
 			(int) strcspn(im->id, "/"), im->id,
-			im->kind == DM_FLOPPY ? "floppy" : "hd", (long long) im->size,
+			kind_names[im->kind], (long long) im->size,
 			im->builtin ? "true" : "false");
 		if (im->in_use)
 			jprintf("\"in_use\":\"%c\",", im->in_use);
@@ -667,8 +670,7 @@ static httpd_handle_t web_server;
 
 static void upload_names(const char *path, char *tmp, char *bak)
 {
-	const char *dir = strncmp(path, DM_DIR_FLOPPY, strlen(DM_DIR_FLOPPY)) == 0 ?
-		DM_DIR_FLOPPY : DM_DIR_HDD;
+	const char *dir = diskmgr_kind_dir(diskmgr_path_kind(path));
 	snprintf(tmp, DM_PATH_MAX, "%s/UPLOAD.TMP", dir);
 	if (bak)
 		snprintf(bak, DM_PATH_MAX, "%s/UPLOAD.BAK", dir);
@@ -745,7 +747,7 @@ static esp_err_t image_put(httpd_req_t *req)
 		return send_dm_error(req, DM_ERR_READONLY);
 	if (!diskmgr_sd_present())
 		return send_dm_error(req, DM_ERR_NOSD);
-	int floppy = strncmp(path, DM_DIR_FLOPPY, strlen(DM_DIR_FLOPPY)) == 0;
+	int kind = diskmgr_path_kind(path);
 	/* The whole image in this request, or (offset and total given) a part of
 	   it: one request carries less than 4 GB (the server's content length
 	   is 32 bits). */
@@ -764,10 +766,12 @@ static esp_err_t image_put(httpd_req_t *req)
 	}
 	if (total == 0)
 		return send_error(req, 400, "Empty upload (Content-Length is needed)");
-	if (floppy && !diskmgr_floppy_size(total))
+	if (kind == DM_FLOPPY && !diskmgr_floppy_size(total))
 		return send_error(req, 400, "Not the size of a floppy disk image");
-	if (!floppy && (total < 4 * 1008 * 512 || total % 512))
+	if (kind == DM_HD && (total < 4 * 1008 * 512 || total % 512))
 		return send_error(req, 400, "Not the size of a hard disk image");
+	if (kind == DM_CD && !diskmgr_cd_size(total))
+		return send_error(req, 400, "Not the size of a CD image");
 	if ((err = diskmgr_size_err(total)) != 0)
 		return send_dm_error(req, err);
 	/* (asked before the bytes arrive, not when they are to take their name) */
@@ -831,9 +835,9 @@ static esp_err_t image_put(httpd_req_t *req)
 		/* FAT cannot rename onto a file.  The old image steps aside and comes
 		   back if the new one cannot take its name, so one of them is always
 		   there.  Power lost in between leaves the old one as UPLOAD.BAK,
-		   which comes back as RESCUEn.IMG at the next start; one that is
+		   which comes back as RESCUEn.IMG (.ISO) at the next start; one that is
 		   here now is such an image, not ours to delete. */
-		if (diskmgr_rescue_bak(floppy ? DM_DIR_FLOPPY : DM_DIR_HDD) != 0) {
+		if (diskmgr_rescue_bak(diskmgr_kind_dir(kind)) != 0) {
 			r = -2;
 		} else if (rename(path, bak) != 0) {
 			ESP_LOGE(TAG, "rename %s: %s", path, strerror(errno));
@@ -863,7 +867,8 @@ static esp_err_t image_put(httpd_req_t *req)
 	if (r == -4)
 		return send_error(req, 500, "The upload failed, and the image it was to replace "
 				  "could not be given its name back: it is on the card as "
-				  "UPLOAD.BAK and is listed as RESCUE0.IMG after a restart");
+				  "UPLOAD.BAK and is listed as RESCUE0.IMG (a CD image: "
+				  "RESCUE0.ISO) after a restart");
 	if (r == -3)
 		return send_dm_error(req, DM_ERR_NOSPACE);
 	return r ? send_dm_error(req, DM_ERR_IO) : send_ok(req);
@@ -923,6 +928,10 @@ static int fs_begin(httpd_req_t *req, const char *prefix, int writing, int new_n
 	int err = image_arg(req, prefix, image);
 	if (err) {
 		send_dm_error(req, err);
+		return -1;
+	}
+	if (diskmgr_path_kind(image) == DM_CD) {
+		send_dm_error(req, DM_ERR_NOFS);
 		return -1;
 	}
 	if (query_get(req, "path", sub, sizeof(sub)) != 0 || sub[0] != '/')

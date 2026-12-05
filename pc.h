@@ -123,6 +123,7 @@ PC *pc_new(SimpleFBDrawFunc *redraw, void *redraw_data,
 void pc_vga_step(void *o);
 void pc_step(PC *pc);
 int pc_change_hd(PC *pc, int drive, const char *path);
+int pc_change_cd(PC *pc, int drive, const char *path);
 
 void mixer_callback(void *opaque, uint8_t *stream, int free);
 

@@ -4,8 +4,8 @@ import { ApiError, uploadImage, type FolderId, type Upload } from "@/lib/api";
 import { useBoard } from "@/lib/board";
 import { useConfirm } from "@/lib/confirm";
 import { formatSize } from "@/lib/format";
-import { FS_LABEL, FS_UNKNOWN, HD_MIN, MB, isFloppySize } from "@/lib/labels";
-import { asImageName, imageNameError, proposeImageName } from "@/lib/names";
+import { CD_MIN, CD_SECTOR, FS_LABEL, FS_UNKNOWN, HD_MIN, MB, driveName, isFloppySize } from "@/lib/labels";
+import { asImageName, imageExt, imageNameError, proposeImageName } from "@/lib/names";
 import { toast } from "@/lib/toast";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -13,12 +13,12 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 
-type Dest = "floppy" | "hdd";
+type Dest = "floppy" | "hdd" | "cdrom";
 interface Item {
   key: number;
   file: File;
   name: string;
-  /** stored as a floppy image or as a hard disk image */
+  /** stored as a floppy image, as a hard disk image or as a CD image */
   dest: Dest;
   status: "pending" | "uploading" | "done" | "error";
   progress: number;
@@ -26,17 +26,29 @@ interface Item {
 }
 
 let itemKey = 1;
-const DEST_LABEL: Record<Dest, string> = { floppy: "Floppy", hdd: "Hard disk" };
+const DEST_LABEL: Record<Dest, string> = { floppy: "Floppy", hdd: "Hard disk", cdrom: "CD-ROM" };
 
-/** "Floppy", "Hard disk / DOS / GAMES" */
+/**
+ * What a chosen file is taken for. A CD image is told by its name, not its size: a file
+ * called *.iso, and, while the page shows a folder of CD images, any file not called
+ * *.img. Everything else is a floppy or a hard disk image by its size.
+ */
+function proposeDest(file: File, folder: FolderId): Dest {
+  if (/\.iso$/i.test(file.name)) return "cdrom";
+  if (folder.split("/")[0] === "cdrom" && !/\.img$/i.test(file.name)) return "cdrom";
+  return isFloppySize(file.size) || file.size < HD_MIN ? "floppy" : "hdd";
+}
+
+/** "Floppy", "Hard disk / DOS / GAMES", "CD-ROM / GAMES" */
 export function folderLabel(folder: FolderId): string {
   const [top, ...rest] = folder.split("/");
   return [top === "builtin" ? "Built-in" : DEST_LABEL[top as Dest], ...rest].join(" / ");
 }
 
 /**
- * Upload image files, one after the other. Each gets an 8.3 name ending in .IMG and is
- * stored as a floppy or a hard disk image (proposed from its size). Images of the kind
+ * Upload image files, one after the other. Each is stored as a floppy or a hard disk
+ * image (proposed from its size) under an 8.3 name ending in .IMG, or as a CD image
+ * (proposed from its name, see proposeDest) under one ending in .ISO. Images of the kind
  * of the folder the page shows go into that folder, the others to the top of their kind.
  */
 export function UploadImagesDialog({
@@ -57,15 +69,18 @@ export function UploadImagesDialog({
   useEffect(() => {
     if (files) {
       setItems(
-        files.map((file) => ({
-          key: itemKey++,
-          file,
-          name: proposeImageName(file.name),
-          dest: isFloppySize(file.size) || file.size < HD_MIN ? "floppy" : "hdd",
-          status: "pending",
-          progress: 0,
-          error: null,
-        })),
+        files.map((file) => {
+          const dest = proposeDest(file, folder);
+          return {
+            key: itemKey++,
+            file,
+            name: proposeImageName(file.name, imageExt(dest)),
+            dest,
+            status: "pending",
+            progress: 0,
+            error: null,
+          };
+        }),
       );
       setRunning(false);
     }
@@ -78,36 +93,55 @@ export function UploadImagesDialog({
     setItems((list) => list.map((it) => (it.key === key ? { ...it, ...p } : it)));
 
   const target = (dest: Dest): FolderId => (folder.split("/")[0] === dest ? folder : dest);
-  const idOf = (it: Item) => `${target(it.dest)}/${asImageName(it.name)}`;
+  const finalName = (it: Item) => asImageName(it.name, imageExt(it.dest));
+  const idOf = (it: Item) => `${target(it.dest)}/${finalName(it)}`;
+  /** Another kind: a name that ended as the old kind's do ends as the new one's. */
+  const setDest = (it: Item, dest: Dest) => {
+    const was = imageExt(it.dest);
+    const name = it.name.endsWith(was) ? it.name.slice(0, -was.length) + imageExt(dest) : it.name;
+    patch(it.key, { dest, name, status: "pending", error: null });
+  };
 
-  /** What the board would refuse a hard disk image of that size for, known before sending. */
-  const badHd = (size: number): string | null =>
+  /** What the board would refuse an image of that size for on this card, whatever is in it. */
+  const badOnCard = (size: number): string | null =>
     !sd.fs
       ? `${FS_UNKNOWN}.`
       : size > sd.max_image
         ? sd.fs !== "exfat"
           ? `Too big for this card: ${FS_LABEL[sd.fs]} holds files up to 4 GB. Format the card exFAT for bigger images.`
           : "Too big for the emulated drive (128 GB at most)."
-        : size < HD_MIN
+        : null;
+  /** What the board would refuse a hard disk image of that size for, known before sending. */
+  const badHd = (size: number): string | null =>
+    badOnCard(size) ??
+    (size < HD_MIN
           ? `Too small for a hard disk image (${formatSize(HD_MIN)} at least).`
           : size % 512
-            ? "Not a hard disk image: its size is not a whole number of 512-byte sectors."
-            : null;
+          ? "Not a hard disk image: its size is not a whole number of 512-byte sectors."
+          : null);
+  /** The same for a CD image: a plain ISO file is whole 2048-byte sectors, 17 at least. */
+  const badCd = (size: number): string | null =>
+    badOnCard(size) ??
+    (size < CD_MIN
+      ? `Too small for a CD image (${formatSize(CD_MIN)} at least).`
+      : size % CD_SECTOR
+        ? "Not a CD image: its size is not a whole number of 2048-byte sectors. Only plain .ISO files work, not BIN/CUE or other formats."
+        : null);
 
   const todo = items.filter((it) => it.status !== "done");
   const problems = new Map<number, string>();
   const notes = new Map<number, string>();
   const replaces = new Map<number, string>();
   for (const it of todo) {
-    const final = asImageName(it.name);
+    const final = finalName(it);
     const id = idOf(it);
     const existing = state.images.find((im) => im.id === id);
-    const nameErr = imageNameError(final);
-    const hd = it.dest === "hdd" ? badHd(it.file.size) : null;
+    const nameErr = imageNameError(final, imageExt(it.dest));
+    const hd = it.dest === "hdd" ? badHd(it.file.size) : it.dest === "cdrom" ? badCd(it.file.size) : null;
     if (nameErr) problems.set(it.key, nameErr);
     else if (items.some((o) => o.key !== it.key && idOf(o) === id)) problems.set(it.key, "The same name is used twice");
     else if (hd) problems.set(it.key, hd);
-    else if (existing?.in_use) problems.set(it.key, `${final} is in drive ${existing.in_use.toUpperCase()}: — detach it first`);
+    else if (existing?.in_use) problems.set(it.key, `${final} is in ${driveName(existing.in_use)} — ${existing.in_use === "e" ? "eject" : "detach"} it first`);
     else if (existing?.busy) problems.set(it.key, `${final} is busy`);
     else if (existing) {
       replaces.set(it.key, final);
@@ -143,7 +177,7 @@ export function UploadImagesDialog({
     for (const it of queue) {
       if (stop.current) break;
       const id = idOf(it);
-      const final = asImageName(it.name);
+      const final = finalName(it);
       let overwrite = replaces.has(it.key);
       for (;;) {
         patch(it.key, { status: "uploading", progress: 0, error: null });
@@ -185,7 +219,7 @@ export function UploadImagesDialog({
     setRunning(false);
     void refresh();
     if (!failed && !stop.current) {
-      toast("success", sent === 1 && last ? `${asImageName(last.name)} uploaded (${formatSize(last.file.size)})` : `${sent} images uploaded`);
+      toast("success", sent === 1 && last ? `${finalName(last)} uploaded (${formatSize(last.file.size)})` : `${sent} images uploaded`);
       onClose();
     }
   };
@@ -211,9 +245,9 @@ export function UploadImagesDialog({
         <DialogHeader>
           <DialogTitle>Upload {items.length === 1 ? "a disk image" : `${items.length} disk images`}</DialogTitle>
           <DialogDescription>
-            Raw floppy or hard disk image files, stored on the SD card under an 8.3 name ending in .IMG. Floppy images
-            are a standard floppy size up to 3.84 MB
-            <span data-testid="hd-limit">{sd.fs ? `; hard disk images go up to ${formatSize(sd.max_image)} on this card` : ""}</span>.
+            Raw floppy or hard disk image files, stored on the SD card under an 8.3 name ending in .IMG, and CD images:
+            plain .ISO files, stored under a name ending in .ISO. Floppy images are a standard floppy size up to 3.84 MB
+            <span data-testid="hd-limit">{sd.fs ? `; hard disk images go up to ${formatSize(sd.max_image)} on this card, and so do CD images` : ""}</span>.
           </DialogDescription>
         </DialogHeader>
 
@@ -240,10 +274,11 @@ export function UploadImagesDialog({
                     aria-label={`Kind of ${it.file.name}`}
                     value={it.dest}
                     disabled={!editable}
-                    onChange={(e) => patch(it.key, { dest: e.target.value as Dest, status: "pending", error: null })}
+                    onChange={(e) => setDest(it, e.target.value as Dest)}
                   >
                     <option value="floppy">Floppy</option>
                     <option value="hdd">Hard disk</option>
+                    <option value="cdrom">CD-ROM</option>
                   </NativeSelect>
                   <div className="min-w-0 flex-1 basis-32 text-xs text-muted-foreground">
                     <div className="truncate" title={it.file.name}>

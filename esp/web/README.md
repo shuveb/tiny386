@@ -1,6 +1,6 @@
 # Disk manager web UI
 
-The page the board serves on port 80 to manage floppy and hard disk images of the
+The page the board serves on port 80 to manage floppy, hard disk and CD images of the
 emulated PC, and to change its settings (picture size on HDMI, volume ...). Vite + React + TypeScript + Tailwind, shadcn/ui-style components in
 `src/components/ui/`. The HTTP API it talks to is in [`API.md`](API.md).
 
@@ -36,6 +36,7 @@ dev server. Its state is changed for testing with `GET /mock/set?...`:
 | `settingsfail=1` / `settingsfail=0` | a change of settings takes effect but answers 500 "could not be stored" / is stored |
 | `set=<key>:<value>` | a setting changed on the board itself, as from its on-screen menu (`set=volume:40`, `set=scale:4:3`: the value is what follows the first colon) |
 | `mode=<W>x<H>` | the size of the PC's picture, its video mode (`mode=640x480`; 720x400 at the start) |
+| `fixed=<letters>` / `fixed=` | drives that `tiny386.ini` uses for something else: `drives.X.fixed` is true and a change answers 400 (`fixed=e`) / none |
 | `reset=1` | back to the initial images, drives and settings |
 
 The answer is the mock's settings, with `upload` (the upload in parts in progress,
@@ -43,8 +44,10 @@ between two parts), `receiving` (the image a request is bringing right now) and 
 (id, size and SHA-256 of the last image upload that finished).
 
 `floppy/NOFS.IMG` is an image without a file system (400 from `/api/fs`).
-The mock starts with the folders `hdd/WIN` (one image), `hdd/WIN/OLD` (empty) and
-`floppy/BOOT` (one image). `/mock/set?foreign=<folder id>` puts a file that is no image
+The mock starts with the folders `hdd/WIN` (one image), `hdd/WIN/OLD` (empty),
+`floppy/BOOT` (one image) and `cdrom/GAMES` (one CD image, `QUAKE.ISO`), two CD images
+at the top of `cdrom` (`FD14LIVE.ISO`, `DRIVERS.ISO`) and an empty CD-ROM drive
+(drive `e`). CD images have no content in the mock, as nothing looks into them. `/mock/set?foreign=<folder id>` puts a file that is no image
 into a folder: it cannot be deleted then, as on the board.
 
 ## Build

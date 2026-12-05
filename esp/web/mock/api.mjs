@@ -4,7 +4,7 @@
 // Extra endpoint for testing, not part of the firmware:
 //   GET /mock/set?sd=0|1&unreadable=0|1&formatfail=0|1&paused=0|1&free=<bytes>&busy=<image id>&idle=<image id>
 //                &foreign=<folder id>&slow=0|1&jobfail=0|1&jobms=<ms>&fs=exfat|fat32|fat16|unknown&sderror=<text>
-//                &partfail=<n>&reset=1
+//                &partfail=<n>&fixed=<drive letter>&reset=1
 // It answers with the current mock settings.
 //
 // Images have a size and a file tree but no content: an upload is counted, hashed
@@ -64,7 +64,7 @@ function freedosFiles() {
   ];
 }
 
-/** folder: "builtin", "floppy", "hdd", or a folder on the card below the last two ("hdd/WIN"). */
+/** folder: "builtin", "floppy", "hdd", "cdrom", or a folder on the card below the last three ("hdd/WIN"). */
 function image(folder, name, kind, size, root) {
   const dirName = folder.split("/")[0];
   return {
@@ -180,13 +180,18 @@ function reset() {
 
   add(image("hdd/WIN", "WIN95.IMG", "hd", 268435456, dir("", [dir("WINDOWS", [file("WIN.COM", 22679)])])));
   add(image("floppy/BOOT", "DOS5.IMG", "floppy", 1474560, dir("", [file("COMMAND.COM", 47845, "1991-04-09T05:00:00")])));
+  // CD images: plain ISO files, whole 2048-byte sectors; they cannot be looked into
+  add(image("cdrom", "FD14LIVE.ISO", "cd", 201728 * 2048, null));
+  add(image("cdrom", "DRIVERS.ISO", "cd", 9216 * 2048, null));
+  add(image("cdrom/GAMES", "QUAKE.ISO", "cd", 298496 * 2048, null));
 
   S = {
     images,
-    folders: new Set(["hdd/WIN", "hdd/WIN/OLD", "floppy/BOOT"]),
+    folders: new Set(["hdd/WIN", "hdd/WIN/OLD", "floppy/BOOT", "cdrom/GAMES"]),
     foreign: new Set(),
     jobFolder: null,
-    drives: { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null },
+    drives: { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null, e: null },
+    fixed: new Set(),   // drives tiny386.ini uses for something else (drives.X.fixed)
     sd: true,
     sdState: "ok",      // none | ok | unreadable | formatting (S.sd is true only with "ok")
     sdError: null,
@@ -216,7 +221,16 @@ function reset() {
 }
 reset();
 
-const DEFAULT_DRIVES = { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null };
+const DEFAULT_DRIVES = { a: "builtin/FREEDOS.IMG", b: null, c: "builtin/HD.IMG", d: null, e: null };
+const LETTERS = "abcde";
+/** The kind of image a drive takes: a, b floppies, c, d hard disks, e the CD-ROM drive. */
+const driveKind = (l) => (l === "e" ? "cd" : l === "c" || l === "d" ? "hd" : "floppy");
+const KIND_WORD = { floppy: "floppy", hd: "hard disk", cd: "CD" };
+const SD_DIR = { floppy: "FLOPPY", hdd: "HDD", cdrom: "CDROM" };
+/** What the board takes as a CD image upload: whole 2048-byte sectors, 17 at least. */
+const CD_SECTOR = 2048;
+const CD_MIN = 17 * CD_SECTOR;
+const NO_CD_FS = "CD images cannot be looked into";
 /** What the board takes as a hard disk image upload (web.c, image_put). */
 const HD_MIN = 4 * 1008 * 512;
 /** sd.max_image: where the drive's 28-bit sector numbers end, or the largest FAT file. */
@@ -239,14 +253,15 @@ const FOLDER_RE = new RegExp(`^[${NAME_CHARS}]{1,8}$`);
 const FOLDER_NAME_ERROR = "Folder names are 1 to 8 characters, upper-case, without a dot (like GAMES)";
 const FOLDER_DEPTH = 4;
 const NO_FOLDER = "No such folder";
-const isTop = (id) => id === "floppy" || id === "hdd";
+const isTop = (id) => id === "floppy" || id === "hdd" || id === "cdrom";
+const topOf = (id) => id.split("/")[0];
 const folderExists = (id) => isTop(id) || S.folders.has(id);
 const parentOf = (id) => id.slice(0, id.lastIndexOf("/"));
 const lastOf = (id) => id.slice(id.lastIndexOf("/") + 1);
 /** Why `id` cannot be a folder's id on the card: [status, text], or null (parse_id in diskmgr.c). */
 function folderIdError(id) {
   const [top, ...names] = id.split("/");
-  if (top !== "floppy" && top !== "hdd") return [400, "Bad request"];
+  if (!isTop(top)) return [400, "Bad request"];
   if (!names.every((n) => FOLDER_RE.test(n))) return [400, FOLDER_NAME_ERROR];
   if (names.length > FOLDER_DEPTH) return [400, "Folders go 4 deep at most"];
   return null;
@@ -254,7 +269,10 @@ function folderIdError(id) {
 /** The images in a folder, however deep. */
 const imagesIn = (id) => [...S.images.values()].filter((im) => im.id.startsWith(id + "/"));
 const IMAGE_NAME_ERROR = "Image names are upper-case 8.3 and end in .IMG (like GAMES.IMG)";
-const imageNameOk = (name) => NAME_RE.test(name) && name.endsWith(".IMG");
+const CD_NAME_ERROR = "CD image names are upper-case 8.3 and end in .ISO (like GAMES.ISO)";
+/** top: the top folder the image is (or would be) under: *.ISO under cdrom, *.IMG elsewhere. */
+const imageNameOk = (name, top = "hdd") => NAME_RE.test(name) && name.endsWith(top === "cdrom" ? ".ISO" : ".IMG");
+const imageNameError = (top) => (top === "cdrom" ? CD_NAME_ERROR : IMAGE_NAME_ERROR);
 /** Built-in images are found whatever the case; names on the card are upper-case only. */
 const imageKey = (id) => (id.startsWith("builtin/") ? id.toUpperCase().replace(/^BUILTIN/, "builtin") : id);
 
@@ -264,7 +282,7 @@ function visible(im) {
   return im.builtin || S.sd;
 }
 function inUse(id) {
-  for (const l of "abcd") if (S.drives[l] === id) return l;
+  for (const l of LETTERS) if (S.drives[l] === id) return l;
   return null;
 }
 function sdFree() {
@@ -354,15 +372,16 @@ async function readJson(req) {
 
 function stateJson() {
   const drives = {};
-  for (const l of "abcd") {
+  for (const l of LETTERS) {
     const im = S.drives[l] ? S.images.get(S.drives[l]) : null;
+    const rest = { kind: driveKind(l), fixed: S.fixed.has(l) };
     drives[l] = im
       ? {
           image: im.id,
-          path: im.builtin ? `/spiflash/${im.name}` : `/sdcard/${im.id.replace(/^hdd/, "HDD").replace(/^floppy/, "FLOPPY")}`,
-          fixed: false,
+          path: im.builtin ? `/spiflash/${im.name}` : `/sdcard/${SD_DIR[im.dir]}${im.id.slice(im.dir.length)}`,
+          ...rest,
         }
-      : { image: null, path: null, fixed: false };
+      : { image: null, path: null, ...rest };
   }
   const images = [...S.images.values()].filter(visible).map((im) => ({
     id: im.id, name: im.name, folder: im.folder, dir: im.dir, kind: im.kind, size: im.size,
@@ -412,19 +431,21 @@ function sendZeros(res, size, name) {
 async function drivePut(req, res, letter) {
   const body = await readJson(req);
   if (!body || !("image" in body)) return fail(res, 400, "Bad request: image is missing");
-  const kind = letter === "a" || letter === "b" ? "floppy" : "hd";
+  const kind = driveKind(letter);
+  if (S.fixed.has(letter)) return fail(res, 400, "This drive is set in tiny386.ini");
   if (body.image === null) {
     S.drives[letter] = null;
   } else {
     const im = S.images.get(imageKey(String(body.image)));
     if (!im || !visible(im)) return fail(res, 404, `No image ${body.image}`);
     if (im.kind !== kind)
-      return fail(res, 400, `${im.name} is not a ${kind === "hd" ? "hard disk" : "floppy"} image`);
+      return fail(res, 400, `${im.name} is not a ${KIND_WORD[kind]} image`);
     if (im.busy > 0) return fail(res, 409, `${im.name} is busy`);
     const used = inUse(im.id);
     if (used && used !== letter) return fail(res, 409, `${im.name} is already in drive ${used.toUpperCase()}:`);
     S.drives[letter] = im.id;
   }
+  // a floppy or a CD is changed while the PC runs; a hard disk change resets it
   if (kind === "hd") S.resets++;
   ok(res);
 }
@@ -481,9 +502,9 @@ async function imagePut(req, res, id, query) {
   const folder = parentOf(id);
   const name = lastOf(id);
   const d = id.split("/")[0];
-  if (d !== "floppy" && d !== "hdd") return failBody(req, res, 400, "Images can only be uploaded to floppy or hdd");
+  if (!isTop(d)) return failBody(req, res, 400, "Images can only be uploaded to floppy, hdd or cdrom");
   if (!S.sd) return failBody(req, res, 400, "No SD card");
-  if (!imageNameOk(name)) return failBody(req, res, 400, IMAGE_NAME_ERROR);
+  if (!imageNameOk(name, d)) return failBody(req, res, 400, imageNameError(d));
   const folderErr = folderIdError(folder);
   if (folderErr) return failBody(req, res, ...folderErr);
   const len = req.headers["content-length"];
@@ -503,6 +524,8 @@ async function imagePut(req, res, id, query) {
     return failBody(req, res, 400, `${size} bytes is not a standard floppy size`);
   if (d === "hdd" && (size < HD_MIN || size % 512))
     return failBody(req, res, 400, "Not the size of a hard disk image");
+  if (d === "cdrom" && (size < CD_MIN || size % CD_SECTOR))
+    return failBody(req, res, 400, "Not the size of a CD image");
   const sizeErr = sizeError(size);
   if (sizeErr) return failBody(req, res, ...sizeErr);
   if (!folderExists(folder)) return failBody(req, res, 404, NO_FOLDER);
@@ -549,12 +572,14 @@ async function imagePut(req, res, id, query) {
     return send(res, 200, { ok: true, received: up.received });
   }
   if (!folderExists(folder)) return fail(res, 500, "Read or write error"); // deleted meanwhile
-  S.images.set(id, image(folder, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
+  S.images.set(id, d === "cdrom" ? image(folder, name, "cd", size, null) : image(folder, name, d === "floppy" ? "floppy" : "hd", size, dir("", [])));
   S.last = { id, size, sha256: up.hash.digest("hex") };
   send(res, 200, { ok: true });
 }
 
 function imageGet(res, im) {
+  const l = inUse(im.id);
+  if (l) return fail(res, 409, "The image is attached to a drive");
   im.busy++;
   res.on("close", () => im.busy--);
   sendZeros(res, im.size, im.name);
@@ -624,11 +649,12 @@ async function moveEndpoint(req, res) {
   const { from, to } = body;
   if (from.startsWith("builtin") || to.startsWith("builtin")) return fail(res, 400, "Built-in images cannot be changed");
   if (!S.sd) return fail(res, 400, "No SD card");
-  const isImage = /\.IMG$/i.test(from);
-  const CROSS = "Floppy images stay under floppy and hard disk images under hdd, and a folder cannot go into itself";
+  // (folders have no dot in their names: with one it is an image, *.IMG or, under cdrom, *.ISO)
+  const isImage = lastOf(from).includes(".");
+  const CROSS = "Floppy images stay under floppy, hard disk images under hdd and CD images under cdrom, and a folder cannot go into itself";
   if (isImage) {
     for (const id of [from, to]) {
-      if (!imageNameOk(lastOf(id))) return fail(res, 400, IMAGE_NAME_ERROR);
+      if (!imageNameOk(lastOf(id), topOf(id))) return fail(res, 400, imageNameError(topOf(id)));
       const err = folderIdError(parentOf(id));
       if (err) return fail(res, ...err);
     }
@@ -688,6 +714,8 @@ async function fsEndpoint(req, res, what, im, query) {
   const method = req.method;
   const hasBody = method === "PUT";
   const bad = async (status, error) => (hasBody ? failBody(req, res, status, error) : fail(res, status, error));
+  // nothing inside a CD image is read or written, in the drive or not
+  if (im.kind === "cd") return bad(400, NO_CD_FS);
   if (!path.startsWith("/")) return bad(400, "path must start with /");
 
   if (what === "fs" && method === "GET") {
@@ -815,13 +843,13 @@ function mockSet(res, q) {
     if (!S.sd) {
       for (const [id, im] of S.images) if (!im.builtin) S.images.delete(id);
       S.folders.clear();
-      for (const l of "abcd") if (S.drives[l] && !S.images.has(S.drives[l])) S.drives[l] = null;
+      for (const l of LETTERS) if (S.drives[l] && !S.images.has(S.drives[l])) S.drives[l] = null;
     }
   }
   if (sd !== null) {
     S.sd = sd;
     S.sdState = sd ? "ok" : "none";
-    if (!sd) for (const l of "abcd") if (S.drives[l] && !S.images.get(S.drives[l])?.builtin) S.drives[l] = null;
+    if (!sd) for (const l of LETTERS) if (S.drives[l] && !S.images.get(S.drives[l])?.builtin) S.drives[l] = null;
   }
   if (["exfat", "fat32", "fat16"].includes(q.get("fs"))) S.sdFs = q.get("fs");
   // a card that is mounted ("ok") but whose file system the board could not read
@@ -835,6 +863,8 @@ function mockSet(res, q) {
   if (q.has("jobms")) S.jobMs = Math.max(200, Number(q.get("jobms")) || 5000);
   if (q.has("free")) S.sdFreeOverride = q.get("free") === "" ? null : Number(q.get("free"));
   if (q.has("foreign")) S.foreign.add(q.get("foreign"));
+  // a drive tiny386.ini uses for something else: fixed=e, and fixed= for none
+  if (q.has("fixed")) S.fixed = new Set([...q.get("fixed")].filter((l) => LETTERS.includes(l)));
   if (flag("settingsfail") !== null) S.settingsFail = flag("settingsfail");
   if (/^[1-9]\d{2}x[1-9]\d{2}$/.test(q.get("mode") ?? "")) S.mode = q.get("mode");
   // a setting changed on the board itself (its on-screen menu): set=volume:40
@@ -893,7 +923,7 @@ export async function handle(req, res) {
 
     if (what === "state" && n === 2 && m === "GET") {
       send(res, 200, stateJson());
-    } else if (what === "drive" && n === 3 && m === "PUT" && "abcd".includes(a) && a.length === 1) {
+    } else if (what === "drive" && n === 3 && m === "PUT" && LETTERS.includes(a) && a.length === 1) {
       await drivePut(req, res, a);
     } else if (what === "reset" && n === 2 && m === "POST") {
       await consume(req);
@@ -901,7 +931,7 @@ export async function handle(req, res) {
       ok(res);
     } else if (what === "defaults" && n === 2 && m === "POST") {
       await consume(req);
-      for (const l of "abcd") {
+      for (const l of LETTERS) {
         const id = DEFAULT_DRIVES[l];
         S.drives[l] = id && S.images.has(id) ? id : null;
       }

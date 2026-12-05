@@ -375,6 +375,7 @@ struct IDEState {
     uint8_t sense_key;
     uint8_t asc;
     uint8_t cdrom_changed;
+    uint8_t ua_reported; /* the pending UNIT ATTENTION has failed a command */
     int packet_transfer_size;
     int elementary_transfer_size;
     int io_buffer_index;
@@ -1233,15 +1234,26 @@ static void ide_atapi_cmd(IDEState *s)
 #endif
     /* If there's a UNIT_ATTENTION condition pending, only
        REQUEST_SENSE and INQUIRY commands are allowed to complete. */
-    if (s->sense_key == SENSE_UNIT_ATTENTION &&
+    /* (It fails one command, as on a real drive, not every command until
+       a REQUEST SENSE: the DOS driver UDVD2 reads the sense key from the
+       error register and never sends one.  The sense data stay for a
+       REQUEST SENSE that does come.) */
+    if (s->sense_key == SENSE_UNIT_ATTENTION && !s->ua_reported &&
         s->io_buffer[0] != GPCMD_REQUEST_SENSE &&
         s->io_buffer[0] != GPCMD_INQUIRY) {
+        s->ua_reported = 1;
         ide_atapi_cmd_check_status(s);
         return;
     }
     switch(s->io_buffer[0]) {
     case GPCMD_TEST_UNIT_READY:
-        if (!s->cdrom_changed) {
+        if (s->bs->get_sector_count(s->bs) == 0) {
+            /* an empty drive (ide_attach_cd() without a file, or after
+               ide_change_cd() took the disc out) is never ready */
+            s->cdrom_changed = 0;
+            ide_atapi_cmd_error(s, SENSE_NOT_READY,
+                                ASC_MEDIUM_NOT_PRESENT);
+        } else if (!s->cdrom_changed) {
             ide_atapi_cmd_ok(s);
         } else {
             s->cdrom_changed = 0;
@@ -1358,6 +1370,11 @@ static void ide_atapi_cmd(IDEState *s)
                 ide_atapi_cmd_ok(s);
                 break;
             }
+            if (s->bs->get_sector_count(s->bs) == 0) {
+                ide_atapi_cmd_error(s, SENSE_NOT_READY,
+                                    ASC_MEDIUM_NOT_PRESENT);
+                break;
+            }
             ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
         }
         break;
@@ -1369,6 +1386,11 @@ static void ide_atapi_cmd(IDEState *s)
             lba = ube32_to_cpu(packet + 2);
             if (nb_sectors == 0) {
                 ide_atapi_cmd_ok(s);
+                break;
+            }
+            if (s->bs->get_sector_count(s->bs) == 0) {
+                ide_atapi_cmd_error(s, SENSE_NOT_READY,
+                                    ASC_MEDIUM_NOT_PRESENT);
                 break;
             }
             transfer_request = packet[9];
@@ -2398,69 +2420,108 @@ int ide_attach(IDEIFState *s, int drive, const char *filename)
     return 0;
 }
 
+/* filename NULL or "": a drive with no disc in it (ide_change_cd() puts one in) */
 int ide_attach_cd(IDEIFState *s, int drive, const char *filename)
 {
     assert(MAX_MULT_SECTORS >= 4);
+    BlockDevice *bs;
+    if (!filename || !filename[0]) {
+        BlockDeviceFile *bf;
+        bs = pcmalloc(sizeof(*bs));
+        bf = pcmalloc(sizeof(*bf));
+        memset(bs, 0, sizeof(*bs));
+        memset(bf, 0, sizeof(*bf));
+        bf->mode = BF_MODE_RO;
+        bs->opaque = bf;
+        bs->get_sector_count = bf_get_sector_count;
+        bs->read_async = bf_read_async;
+        bs->write_async = bf_write_async;
+    } else {
 #ifdef IDE_ENABLE_CISO
-    BlockDevice *bs = block_device_init_ciso(filename);
+        bs = block_device_init_ciso(filename);
 #else
-    BlockDevice *bs = block_device_init(filename, BF_MODE_RO);
+        bs = block_device_init(filename, BF_MODE_RO);
 #endif
+    }
     s->drives[drive] = ide_cddrive_init(s, bs);
+    s->drives[drive]->nb_sectors = bs->get_sector_count(bs);
     return 0;
 }
 
-static void block_device_reinit(BlockDevice *bs, const char *filename)
+/* Another file behind a CD drive's block device, or none (filename NULL).
+   -1, and the old one stays, when the new file cannot be opened. */
+static int block_device_reinit(BlockDevice *bs, const char *filename)
 {
 #ifdef IDE_ENABLE_CISO
     if (bs->get_sector_count == ciso_get_sector_count) {
         BlockDeviceCISO *bf = bs->opaque;
+        BlockDeviceCISO nbf;
+        if (filename && !__ciso_open(&nbf, filename)) {
+            fprintf(stderr, "block_device_reinit: open failed: %s\n", filename);
+            return -1;
+        }
         __ciso_close(bf);
-        __ciso_open(bf, filename);
-        return;
+        if (filename)
+            *bf = nbf;
+        else
+            memset(bf, 0, sizeof(*bf));
+        return 0;
     }
 #endif
     if (bs->get_sector_count != bf_get_sector_count) {
         fprintf(stderr, "block_device_reinit: not supported device\n");
-        return;
+        return -1;
     }
     BlockDeviceFile *bf = bs->opaque;
 
     if (bf->mode != BF_MODE_RO || bs->get_chs) {
         fprintf(stderr, "block_device_reinit: not supported device mode\n");
-        return;
+        return -1;
     }
 
-    int64_t file_size;
-    FILE *f;
-    const char *mode_str = "rb";
+    int64_t file_size = 0;
+    FILE *f = NULL;
 
-    f = fopen(filename, mode_str);
-    if (!f) {
-        fprintf(stderr, "block_device_reinit: open failed: %s\n", filename);
-        return;
+    if (filename) {
+        f = fopen(filename, "rb");
+        if (!f) {
+            fprintf(stderr, "block_device_reinit: open failed: %s\n", filename);
+            return -1;
+        }
+        if (fseeko(f, 0, SEEK_END) != 0 || (file_size = ftello(f)) < 0) {
+            fprintf(stderr, "block_device_reinit: %s: its size cannot be read\n", filename);
+            fclose(f);
+            return -1;
+        }
     }
-
-    fseeko(f, 0, SEEK_END);
-    file_size = ftello(f);
 
     bf->nb_sectors = file_size / 512;
     if (bf->f)
         fclose(bf->f);
     bf->f = f;
     bf->start_offset = 0;
+    return 0;
 }
 
-void ide_change_cd(IDEIFState *sif, int drive, const char *filename)
+/* Another disc in a CD drive while the machine runs, or (filename NULL or
+   "") none: the guest is told the medium has changed.  -1: no CD drive
+   there, or the file cannot be opened; the drive is then as it was. */
+int ide_change_cd(IDEIFState *sif, int drive, const char *filename)
 {
     IDEState *s = sif->drives[drive];
-    if (s && s->drive_kind == IDE_CD) {
-        block_device_reinit(s->bs, filename);
-        s->sense_key = SENSE_UNIT_ATTENTION;
-        s->asc = ASC_MEDIUM_MAY_HAVE_CHANGED;
-        s->cdrom_changed = 1;
-        ide_set_irq(s);
-    }
+    if (filename && !filename[0])
+        filename = NULL;
+    if (!s || s->drive_kind != IDE_CD)
+        return -1;
+    if (block_device_reinit(s->bs, filename) != 0)
+        return -1;
+    s->nb_sectors = s->bs->get_sector_count(s->bs);
+    s->sense_key = SENSE_UNIT_ATTENTION;
+    s->asc = ASC_MEDIUM_MAY_HAVE_CHANGED;
+    s->ua_reported = 0;
+    s->cdrom_changed = 1;
+    ide_set_irq(s);
+    return 0;
 }
 
 /*

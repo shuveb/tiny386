@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type BoardState, type DiskImage, type DriveLetter } from "@/lib/api";
 import { useConfirm } from "@/lib/confirm";
+import { driveKind, driveTag } from "@/lib/labels";
 import { toast, toastError } from "@/lib/toast";
 
 const POLL_MS = 2000;
@@ -79,14 +80,15 @@ export const isHardDisk = (letter: DriveLetter) => letter === "c" || letter === 
 
 export const RESET_WARNING = "This resets the emulated PC.";
 
-/** Attach/detach with the reset confirmation for C: and D:. */
+/** Attach/detach with the reset confirmation for C: and D:; floppies and CDs change live. */
 export function useDriveActions() {
   const { refresh } = useBoard();
   const confirm = useConfirm();
 
   const setDrive = useCallback(
     async (letter: DriveLetter, image: DiskImage | null): Promise<boolean> => {
-      const L = `${letter.toUpperCase()}:`;
+      const cd = driveKind(letter) === "cd";
+      const L = cd ? "the CD-ROM drive" : driveTag(letter);
       const hd = isHardDisk(letter);
       if (hd) {
         const ok = await confirm({
@@ -101,7 +103,7 @@ export function useDriveActions() {
         await api.setDrive(letter, image ? image.id : null);
         toast(
           "success",
-          image ? `${image.name} is in ${L}` : hd ? `${L} detached` : `${L} ejected`,
+          image ? `${image.name} is in ${L}` : hd ? `${L} detached` : cd ? "CD ejected" : `${L} ejected`,
         );
         return true;
       } catch (e) {

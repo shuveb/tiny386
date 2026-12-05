@@ -45,6 +45,8 @@ static const char fdauto[] =
 	"alias reboot=fdapm warmboot\r\n"
 	"alias halt=fdapm poweroff\r\n"
 	"CTMOUSE.EXE\r\n"
+	/* the CD-ROM drive (UDVD2.SYS in FDCONFIG.SYS, copied from the floppy) */
+	"SHSUCDX.COM /D:?ESPCD001 /~+ /Q+\r\n"
 	"echo.\r\n"
 	"echo FreeDOS 1.4 on tiny386, booted from this hard disk image.\r\n"
 	"echo.\r\n";

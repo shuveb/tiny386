@@ -12,20 +12,25 @@ upload) also carries `"code": "exists"`, so that a client can tell it from the o
 ## Image ids
 
 An image is named by `<dir>/<name>`: `dir` is `floppy` (`/sdcard/FLOPPY`), `hdd`
-(`/sdcard/HDD`) or `builtin` (on-board flash, read-only), in lower case. `name` is an
-upper-case 8.3 file name ending in `.IMG` (`GAMES.IMG`): only `*.IMG` files are listed
-as images, and any other name under `floppy` or `hdd` answers 400. Built-in images are
+(`/sdcard/HDD`), `cdrom` (`/sdcard/CDROM`) or `builtin` (on-board flash, read-only), in
+lower case. `name` is an upper-case 8.3 file name ending in `.IMG` (`GAMES.IMG`) under
+`floppy` and `hdd`, and in `.ISO` (`QUAKE.ISO`) under `cdrom`: only `*.IMG` files are
+listed as images there, only `*.ISO` files under `cdrom`, and a name with another ending
+for its top folder answers 400 (`cdrom/GAMES.IMG`, `hdd/QUAKE.ISO`). Built-in images are
 shown the same way (`builtin/FREEDOS.IMG` for `/spiflash/freedos.img`); only their names
 are matched without regard to case.
 
-Under `floppy` and `hdd` there can be **folders**, up to 4 below each other
+**CD images** are plain ISO files: the disc's 2048-byte sectors one after the other. No
+BIN/CUE, no audio tracks. There are no built-in CD images.
+
+Under `floppy`, `hdd` and `cdrom` there can be **folders**, up to 4 below each other
 (`state.folder_depth`): an image in one is `hdd/DOS/GAMES.IMG`, and the folder itself is
-named `hdd/DOS` (its *folder id*; `floppy` and `hdd` are the ids of the two top folders,
-which are always there). A folder's name is 1 to 8 characters of `A-Z 0-9 _ - ~ ! # $ %
+named `hdd/DOS` (its *folder id*; `floppy`, `hdd` and `cdrom` are the ids of the three
+top folders, which are always there). A folder's name is 1 to 8 characters of `A-Z 0-9 _ - ~ ! # $ %
 & ( ) @ ^ { } '`, without a dot (400 otherwise, also for a name in lower case). Folders
 on the card with other names (long ones, ones with a dot) are not listed, nor is
-anything in them. There are no folders under `builtin`. An image is a floppy or a hard
-disk image by the top folder it is under, wherever below it lies.
+anything in them. There are no folders under `builtin`. An image is a floppy, a hard
+disk or a CD image by the top folder it is under, wherever below it lies.
 
 ## State
 
@@ -34,18 +39,21 @@ disk image by the top folder it is under, wherever below it lies.
 ```json
 {
   "drives": {
-    "a": {"image": "builtin/FREEDOS.IMG", "path": "/spiflash/freedos.img", "fixed": false},
-    "b": {"image": null, "path": null, "fixed": false},
-    "c": {"image": "builtin/HD.IMG", "path": "/spiflash/hd.img", "fixed": false},
-    "d": {"image": "hdd/DOS/GAMES.IMG", "path": "/sdcard/HDD/DOS/GAMES.IMG", "fixed": false}
+    "a": {"image": "builtin/FREEDOS.IMG", "path": "/spiflash/freedos.img", "kind": "floppy", "fixed": false},
+    "b": {"image": null, "path": null, "kind": "floppy", "fixed": false},
+    "c": {"image": "builtin/HD.IMG", "path": "/spiflash/hd.img", "kind": "hd", "fixed": false},
+    "d": {"image": "hdd/DOS/GAMES.IMG", "path": "/sdcard/HDD/DOS/GAMES.IMG", "kind": "hd", "fixed": false},
+    "e": {"image": "cdrom/GAMES/QUAKE.ISO", "path": "/sdcard/CDROM/GAMES/QUAKE.ISO", "kind": "cd", "fixed": false}
   },
   "images": [
     {"id": "builtin/FREEDOS.IMG", "name": "FREEDOS.IMG", "folder": "builtin", "dir": "builtin",
      "kind": "floppy", "size": 1474560, "builtin": true, "in_use": "a", "busy": false},
     {"id": "hdd/DOS/GAMES.IMG", "name": "GAMES.IMG", "folder": "hdd/DOS", "dir": "hdd",
-     "kind": "hd", "size": 528482304, "builtin": false, "in_use": "d", "busy": false}
+     "kind": "hd", "size": 528482304, "builtin": false, "in_use": "d", "busy": false},
+    {"id": "cdrom/GAMES/QUAKE.ISO", "name": "QUAKE.ISO", "folder": "cdrom/GAMES", "dir": "cdrom",
+     "kind": "cd", "size": 611319808, "builtin": false, "in_use": "e", "busy": false}
   ],
-  "folders": ["hdd/DOS", "hdd/DOS/OLD", "floppy/BOOT"],
+  "folders": ["hdd/DOS", "hdd/DOS/OLD", "floppy/BOOT", "cdrom/GAMES"],
   "folder_depth": 4,
   "truncated": false,
   "sd": {"present": true, "state": "ok", "error": null,
@@ -58,17 +66,24 @@ disk image by the top folder it is under, wherever below it lies.
 }
 ```
 
+- The drives: `a` and `b` are the floppy drives, `c` and `d` the hard disks, `e` the
+  PC's CD-ROM drive (ATAPI, on the secondary IDE channel). `e` is this API's name for
+  it, not its letter in the PC: DOS gives the CD-ROM the first free letter after the
+  hard disks (D: with one hard disk), so the page calls it "CD-ROM".
+- `drives.X.kind`: the kind of image the drive takes: `floppy` (a, b), `hd` (c, d),
+  `cd` (e).
 - `drives.X.image` is null when the drive is empty; it is also null, with `path` set,
-  when the drive holds a file from outside the three folders (set in `tiny386.ini`).
+  when the drive holds a file from outside the image folders (set in `tiny386.ini`).
 - `drives.X.fixed` is true when the drive cannot be changed from here (the ini file
-  made it a CD-ROM or the raw SD card); `PUT /api/drive/X` then answers 400.
-- `in_use`: drive letter the image is attached to, or null. `busy`: the web side is
+  made it a CD-ROM or the raw SD card; for `e`: the ini file uses that IDE position
+  for something else); `PUT /api/drive/X` then answers 400.
+- `in_use`: the drive the image is in (`a` to `e`), or null. `busy`: the web side is
   reading or writing it (upload, download, browse) right now.
-- `kind`: `floppy` or `hd`.
+- `kind`: `floppy`, `hd` or `cd`.
 - `images[].folder`: the id of the folder the image is in (its id without the name).
   `folders`: the folders made on the card, every one with its full id, in no order
-  (`floppy` and `hdd` themselves are not in it); empty without a card. At most 160
-  images and 64 folders are listed; `truncated` is true when the card holds more, or
+  (`floppy`, `hdd` and `cdrom` themselves are not in it); empty without a card. At most 160
+  images and 64 folders are listed, over the three top folders together; `truncated` is true when the card holds more, or
   when a folder could not be read: the lists are then not everything on the card (a
   folder may hold images that are not shown). `busy` is also true for every image in a folder
   that is being moved or deleted.
@@ -78,16 +93,18 @@ disk image by the top folder it is under, wherever below it lies.
   system: it can be formatted, below), `formatting`; `ok` goes with `present` true.
   `sd.error`: null, or what is wrong with the card: why the last format failed, or,
   with state `ok`, something the user should know about a card that is mounted: it
-  cannot be used (the `FLOPPY` and `HDD` folders could not be made), a format was
+  cannot be used (the `FLOPPY`, `HDD` and `CDROM` folders could not be made), a format was
   asked for but the card could be read after all and was left alone, or an upload
-  that broke off left the image it was replacing as `RESCUEn.IMG`.
+  that broke off left the image it was replacing as `RESCUEn.IMG` (a CD image:
+  `RESCUEn.ISO`).
 - `sd.fs`: the card's file system, `exfat`, `fat32` or `fat16`; null without a readable
   card. `sd.max_image`: the largest image file, in bytes, the card can hold and the
   emulated drive can use: 137438952960 (128 GiB less one sector, where the drive's
   28-bit sector numbers end) on exFAT, 4294966784 (4 GiB less one sector) on FAT32
   and FAT16, whose files stop there; 0 without a readable card, and when the card's
   file system could not be read (`fs` is null then, with state `ok`: creating and
-  uploading answer 500). Images of 4 GB and more need exFAT.
+  uploading answer 500). Images of 4 GB and more need exFAT. CD images have the same
+  limit.
 - `hd_sizes_mb`: the sizes `POST /api/images` takes.
 - `job`: a running or just finished hard disk creation:
   `{"kind": "create", "name": "NEW.IMG", "done": 1048576, "total": 134217728, "error": null, "finished": false}`.
@@ -113,19 +130,22 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
 
 - A change that worked but could not be stored (it is lost at the board's next start)
   answers 500 with a text that says so; the drive has changed all the same.
-- `PUT /api/drive/{a|b|c|d}` body `{"image": "hdd/GAMES.IMG"}` attaches, `{"image": null}`
-  empties the drive. a/b take `floppy` kind images, c/d take `hd` kind. Floppy changes
-  are live. **c/d reset the emulated PC.** 409 when the image is busy or already in
+- `PUT /api/drive/{a|b|c|d|e}` body `{"image": "hdd/GAMES.IMG"}` attaches, `{"image": null}`
+  empties the drive. a/b take `floppy` kind images, c/d take `hd` kind, e takes `cd`
+  kind (`{"image": "cdrom/GAME.ISO"}` puts a disc in, `{"image": null}` ejects it); an
+  image of another kind answers 400. Floppy and CD changes
+  are live: the PC is not reset, and sees the new disc at its next access. **c/d reset the emulated PC.** 404 when there is no such image, 409 when the image is busy or already in
   another drive, 413 when it is bigger than the emulated drive can use (128 GiB). Returns `{"ok": true}`.
 - `POST /api/reset` resets the emulated PC.
-- `POST /api/defaults` forgets the stored drive choices: the drives go back to what
-  `tiny386.ini` says, and the PC resets.
+- `POST /api/defaults` forgets the stored drive choices, that of the CD-ROM drive among
+  them: the drives go back to what `tiny386.ini` says, and the PC resets.
 
 ## Images
 
 - `POST /api/images` body `{"name": "NEW.IMG", "size_mb": 128, "kind": "empty"}` creates
   a hard disk image in `hdd`, or, with `"folder": "hdd/DOS"`, in that folder (404 when
-  it is not there, 400 for one under `floppy`). `size_mb` is one of `state.hd_sizes_mb` (32 MB to 32 GB).
+  it is not there, 400 for one under `floppy` or `cdrom`: only hard disk images are
+  made here). `size_mb` is one of `state.hd_sizes_mb` (32 MB to 32 GB).
   `kind`: `empty` (one formatted partition: FAT16 up to 2048, FAT32 from 4096) or
   `freedos` (the same, bootable, with FreeDOS). Returns 202 `{"ok": true}` at once;
   progress is in `state.job`.
@@ -133,21 +153,26 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   (the image and 1 MB), 413 when the image would be bigger than `sd.max_image` (4096
   and up on a card that is not exFAT; the text says so). While it is made the image is listed as `busy`: it cannot be
   put in a drive, deleted or browsed.
-- `PUT /api/images/{dir}/{name}` raw body = the image file. `dir` is `floppy` or `hdd`,
-  or a folder under one of them (`/api/images/hdd/DOS/NEW.IMG`; 404 when the folder is
-  not there: an upload makes no folders).
+- `PUT /api/images/{dir}/{name}` raw body = the image file. `dir` is `floppy`, `hdd` or
+  `cdrom`, or a folder under one of them (`/api/images/hdd/DOS/NEW.IMG`,
+  `/api/images/cdrom/GAMES/QUAKE.ISO`; 404 when the folder is
+  not there: an upload makes no folders). The name ends in `.IMG` under `floppy` and
+  `hdd` and in `.ISO` under `cdrom` (400 otherwise).
   `Content-Length` is required. Floppy images must be a standard floppy size (160 KB to
   3.84 MB: 163840, 184320, 327680, 368640, 737280, 1228800, 1474560, 1763328, 1802240,
   1884160, 2949120 ... 3932160); hard disk images are 2064384 bytes (4 cylinders) to
-  `sd.max_image` and a multiple of 512 (413 above that); the firmware answers 400
-  otherwise, after reading the whole body. One request carries at most 4 GB less one
+  `sd.max_image` and a multiple of 512 (413 above that); CD images are a whole number
+  of 2048-byte sectors, 34816 bytes (17 sectors) to `sd.max_image` (413 above that;
+  400 "Not the size of a CD image" for the others); the firmware answers 400
+  otherwise, after reading the whole body. What is in the file is not looked at. One request carries at most 4 GB less one
   byte (the server's own 413 above that): bigger images go in parts, below. Add `?overwrite=1` to replace an existing image (without
   it 409 with `"code": "exists"` in the body beside `error`; the other 409s, an image
   in a drive or busy, have no `code`). The new image is complete on the card before the old one goes, so a broken
   upload leaves the old one as it was, and the card needs room for the new image and
   1 MB whatever it replaces (507; also when the card fills up while the image arrives).
   If the board loses power just as the new image takes the old one's name, the old
-  one is listed as `RESCUE0.IMG` (to `RESCUE9.IMG`) at the next start.
+  one is listed as `RESCUE0.IMG` (to `RESCUE9.IMG`) at the next start; a CD image as
+  `RESCUE0.ISO` (to `RESCUE9.ISO`). All of this is the same for the three kinds.
 - **In parts:** `PUT /api/images/{dir}/{name}?offset=N&total=T`, raw body = the bytes
   of the image from `N` on; `T` is the size of the whole image and the same in every
   part. Any upload that starts at 0 (the first part, or a whole
@@ -169,8 +194,11 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   what arrived so far is deleted. `{"ok":
   true}` also when there was none. Without it the bytes stay on the card until the
   next upload starts, 15 minutes have passed or the board restarts.
-- `GET /api/images/{dir}/{name}` downloads (`application/octet-stream`).
+- `GET /api/images/{dir}/{name}` downloads (`application/octet-stream`). 409 when the
+  image is in a drive.
 - `DELETE /api/images/{dir}/{name}` deletes. 409 when in use or busy; 400 for built-in.
+- A CD image is uploaded, downloaded, renamed, moved and deleted like the others, and
+  like them not while it is in its drive (409).
 
 ## Folders of images
 
@@ -178,24 +206,27 @@ mounts after all becomes `ok` as it is, with a note in `sd.error`.
   into must be there (404). 409 with `"code": "exists"` when the name is taken, 400
   for a bad name, a fifth level, or when 64 folders are there.
 - `DELETE /api/folders/hdd/DOS` deletes an empty folder (409 when something is in it).
-  With `?recursive=1` the images and folders in it are deleted too. Every `*.IMG` in it goes, also one a
+  With `?recursive=1` the images and folders in it are deleted too. Every `*.IMG` in it (under `cdrom`: every `*.ISO`) goes, also one a
   cut list (`truncated`) did not show. Files that are not images are never deleted: they stay, the folders
   they are in with them, and the answer is 409 saying so (everything else in it is
   gone by then).
   409 without anything deleted when an image in the folder is in a drive or busy.
 - `POST /api/move` body `{"from": "hdd/A.IMG", "to": "hdd/DOS/B.IMG"}` renames or moves
-  an image (both ids end in `.IMG`), or, with two folder ids
+  an image (both ids end in `.IMG`, or both in `.ISO` under `cdrom`; 400 for a name
+  that does not end as its top folder wants), or, with two folder ids
   (`{"from": "hdd/DOS", "to": "hdd/OLD/DOS"}`), a folder with all that is in it.
   The same id twice does nothing (200). 404 when `from` or the folder `to` goes into
   is not there; 409 with `"code": "exists"` when `to` is; 409 when the image, or an
-  image in the folder, is in a drive or busy; 400 for a move between `floppy` and
-  `hdd`, a folder into itself, a move that would put folders more than 4 deep, the
+  image in the folder, is in a drive or busy; 400 for a move between two of `floppy`,
+  `hdd` and `cdrom`, a folder into itself, a move that would put folders more than 4 deep, the
   top folders themselves and anything `builtin`. A drive's stored choice does not
   follow a move, which is one reason an image in a drive cannot be moved.
 
 ## Files inside an image
 
-`{image}` below is an image id (`hdd/GAMES.IMG`). All of these answer 409 while the
+`{image}` below is the id of a floppy or hard disk image (`hdd/GAMES.IMG`). **A CD
+image cannot be looked into:** for an image under `cdrom` every route of this section
+answers 400 "CD images cannot be looked into", whether it is in the drive or not. All of these answer 409 while the
 image is attached to a drive. `path` is a URL-encoded path inside the image, `/`
 separated, starting with `/` (`/GAMES/KEEN`).
 

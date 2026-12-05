@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { Disc, HardDrive, Power, RotateCcw, Save } from "lucide-react";
-import { api, type DiskImage, type DriveLetter } from "@/lib/api";
-import { RESET_WARNING, isHardDisk, useBoard, useDriveActions } from "@/lib/board";
+import { Disc, Disc3, HardDrive, Power, RotateCcw, Save } from "lucide-react";
+import { api, type DiskImage, type DriveLetter, type ImageKind } from "@/lib/api";
+import { RESET_WARNING, useBoard, useDriveActions } from "@/lib/board";
 import { useConfirm } from "@/lib/confirm";
 import { formatSize } from "@/lib/format";
-import { whereLabel } from "@/lib/labels";
+import { KIND_LABEL, KIND_WORD, driveKind, driveTag, whereLabel } from "@/lib/labels";
 import { toast, toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -12,7 +12,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
-const LETTERS: DriveLetter[] = ["a", "b", "c", "d"];
+const LETTERS: DriveLetter[] = ["a", "b", "c", "d", "e"];
+const KIND_ICON = { floppy: Save, hd: HardDrive, cd: Disc3 } as const;
+/** What a change of that kind of drive does to the PC, for the picker. */
+const CHANGE_NOTE: Record<ImageKind, string> = {
+  floppy: "The floppy is changed while the PC runs.",
+  hd: RESET_WARNING,
+  cd: "The disc is changed while the PC runs: no reset. In DOS the drive has the first free letter after the hard disks.",
+};
 
 function PickerDialog({
   letter,
@@ -24,8 +31,8 @@ function PickerDialog({
   onPick: (letter: DriveLetter, image: DiskImage) => void;
 }) {
   const { state } = useBoard();
-  const hd = letter ? isHardDisk(letter) : false;
-  const kind = hd ? "hd" : "floppy";
+  const kind = (letter && state?.drives[letter]?.kind) || (letter ? driveKind(letter) : "floppy");
+  const Icon = KIND_ICON[kind];
   const choices = (state?.images ?? [])
     .filter((im) => im.kind === kind && !im.in_use && !im.busy)
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -35,17 +42,17 @@ function PickerDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>
-            {hd ? "Hard disk image" : "Floppy image"} for {letter?.toUpperCase()}:
+            {kind === "cd" ? "CD image for the CD-ROM drive" : `${kind === "hd" ? "Hard disk image" : "Floppy image"} for ${letter?.toUpperCase()}:`}
           </DialogTitle>
           <DialogDescription>
-            {hd ? RESET_WARNING : "The floppy is changed while the PC runs."} Images in another drive or busy are
-            not listed.
+            {CHANGE_NOTE[kind]} Images in another drive or busy are not listed.
           </DialogDescription>
         </DialogHeader>
         {choices.length === 0 ? (
           <p className="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
-            No free {hd ? "hard disk" : "floppy"} image. Upload or create one on the{" "}
-            <a href="#/images" className="text-primary underline">
+            No free {KIND_WORD[kind]} image.{" "}
+            {kind === "cd" ? "Put .ISO files in CDROM on the SD card, or upload them on the" : "Upload or create one on the"}{" "}
+            <a href={kind === "cd" ? "#/images/cdrom" : "#/images"} className="text-primary underline">
               Images
             </a>{" "}
             page.
@@ -59,7 +66,7 @@ function PickerDialog({
                   className="flex w-full items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent"
                   onClick={() => letter && onPick(letter, im)}
                 >
-                  {hd ? <HardDrive className="size-4 shrink-0 text-muted-foreground" /> : <Save className="size-4 shrink-0 text-muted-foreground" />}
+                  <Icon className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-mono text-sm font-medium">{im.name}</span>
                     <span className="block text-xs text-muted-foreground">{whereLabel(im)}</span>
@@ -81,8 +88,10 @@ function DriveCard({ letter, onChoose }: { letter: DriveLetter; onChoose: () => 
   const [working, setWorking] = useState(false);
   if (!state) return null;
 
-  const hd = isHardDisk(letter);
   const drive = state.drives[letter];
+  const kind = drive.kind ?? driveKind(letter);
+  const hd = kind === "hd";
+  const cd = kind === "cd";
   const image = drive.image ? state.images.find((im) => im.id === drive.image) : undefined;
   const loaded = drive.image !== null || drive.path !== null;
   const name = image?.name ?? drive.image ?? drive.path;
@@ -97,12 +106,12 @@ function DriveCard({ letter, onChoose }: { letter: DriveLetter; onChoose: () => 
     <Card data-testid={`drive-${letter}`} className="flex flex-col">
       <CardHeader className="flex-row items-center gap-3">
         <div className="flex size-11 items-center justify-center rounded-md border bg-muted font-mono text-xl font-bold">
-          {letter.toUpperCase()}:
+          {cd ? "CD" : driveTag(letter)}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 text-xs uppercase tracking-wide text-muted-foreground">
-            {hd ? <HardDrive className="size-3.5" /> : <Disc className="size-3.5" />}
-            {hd ? "Hard disk" : "Floppy"}
+            {hd ? <HardDrive className="size-3.5" /> : cd ? <Disc3 className="size-3.5" /> : <Disc className="size-3.5" />}
+            {KIND_LABEL[kind]}
           </div>
         </div>
         <span
@@ -132,7 +141,7 @@ function DriveCard({ letter, onChoose }: { letter: DriveLetter; onChoose: () => 
             <div className="font-mono text-[15px] text-muted-foreground" data-testid="drive-image">
               empty
             </div>
-            <div className="mt-1 text-xs text-muted-foreground">{hd ? "No disk attached" : "No floppy in the drive"}</div>
+            <div className="mt-1 text-xs text-muted-foreground">{hd ? "No disk attached" : cd ? "No disc in the drive" : "No floppy in the drive"}</div>
           </>
         )}
       </CardContent>
@@ -206,8 +215,8 @@ export default function DrivesPage() {
 
   return (
     <>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        {LETTERS.map((l) => (
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        {LETTERS.filter((l) => state.drives[l]).map((l) => (
           <DriveCard key={l} letter={l} onChoose={() => choose(l)} />
         ))}
       </div>
@@ -220,7 +229,7 @@ export default function DrivesPage() {
               Board <span className="font-mono text-foreground">{state.net.hostname}</span> at{" "}
               <span className="font-mono text-foreground">{state.net.ip}</span>
               {" · "}
-              {state.paused ? "paused" : "running"}. Changing C: or D: resets the PC; floppies change live.
+              {state.paused ? "paused" : "running"}. Changing C: or D: resets the PC; floppies and CDs change live, without a reset.
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
