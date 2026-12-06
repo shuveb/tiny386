@@ -131,7 +131,11 @@ FL(op_8e): { u8 m = *pc++; int r = (m >> 3) & 7, rm = m & 7;   // MOV Sw,Ew (pro
 	cpu->seg[r].flags = 0;
 	if (r == SEG_SS) {
 		sp_mask = cpu->sp_mask = 0xffff;
-		steps++;   // no interrupt before the next instruction
+		/* no interrupt before the next instruction. Not steps++: in a pre-decoded block the steps are
+		 * only checked at its end and may be below 0 here, and then NEXT left with SS loaded and SP not
+		 * yet (SMARTDRV's "push cs; pop ss; mov sp,...": an interrupt there pushed into its code) */
+		if (steps < 1) steps = 1;
+		else steps++;
 		FV_SKIP;
 	}
 	NEXT; }
@@ -288,7 +292,8 @@ FL(op_pop_seg): {
 	cpu->seg[sg].flags = 0;
 	if (sg == SEG_SS) {
 		sp_mask = cpu->sp_mask = 0xffff;
-		steps++;
+		if (steps < 1) steps = 1;   // (as MOV SS above)
+		else steps++;
 		FV_SKIP;
 	}
 	NEXT; }
