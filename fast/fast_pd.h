@@ -240,6 +240,28 @@ static inline bool pd_same(const struct pd_block *bk)
 	return r;
 }
 
+#ifdef PD_CHECK_STALE
+/* -DPD_CHECK_STALE (testing): a block that is taken for unchanged (its ep is pd_ep) is compared with its code
+ * all the same, and one that differs is reported and decoded again: a store that nothing told the blocks of. */
+static unsigned long pd_stale_n;
+static noinline bool pd_stale(const struct pd_block *bk, const u8 *phys, const char *where)
+{
+	if (pd_same1(bk)) return false;
+	if (pd_stale_n++ < 40 || !(pd_stale_n & 1023)) {
+		int k = 0;
+		while (k < bk->nbytes && bk->host[k] == PD_CODE(bk)[k]) k++;
+		fprintf(stderr, "pd stale (%s) #%lu: block at RAM %06x, %d bytes, %s, ep %u dep %u d %u-%u: byte %d was",
+			where, pd_stale_n, (unsigned) (bk->host - phys), bk->nbytes, bk->code16 ? "16-bit" : "32-bit",
+			(unsigned) bk->ep, (unsigned) bk->dep, bk->dlo, bk->dhi, k);
+		for (int i = k; i < bk->nbytes && i < k + 8; i++) fprintf(stderr, " %02x", PD_CODE(bk)[i]);
+		fprintf(stderr, ", is");
+		for (int i = k; i < bk->nbytes && i < k + 8; i++) fprintf(stderr, " %02x", bk->host[i]);
+		fprintf(stderr, "\n");
+	}
+	return true;
+}
+#endif
+
 /* ---- decoder */
 
 /* a memory operand (mod != 3) into u; returns p past it */
@@ -857,6 +879,9 @@ static struct pd_block *pd_get(CPUI386 *cpu, const u8 *host, const u8 *lim, bool
 		if (bk->host == host && bk->code16 == code16 && (uintptr_t) (host + bk->span) < (uintptr_t) lim) {
 			/* found unchanged since pd_ep last moved (as pd_run takes it): no need to compare again. Every
 			 * RET comes through here, and the compare was 6% of Doom's time on an ESP32-P4. */
+#ifdef PD_CHECK_STALE
+			if (bk->ep == pd_ep && pd_stale(bk, cpu->phys_mem, "get")) { if (!old) old = bk; continue; }
+#endif
 			if (bk->ep == pd_ep || pd_same(bk)) return bk;
 			if (!old) old = bk;
 		}

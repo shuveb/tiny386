@@ -348,6 +348,12 @@ pd_try:   // bk from pd_get: checked
 	goto pd_start;
 pd_run:   // bk from a link
 	PDS(link_hit);
+#ifdef PD_CHECK_STALE
+	if (bk->ep == pd_ep && pd_stale(bk, cpu->phys_mem, "link")) {
+		bk = pd_get(cpu, pc, win_end, code16);
+		goto pd_try;
+	}
+#endif
 	if (bk->ep != pd_ep) {   // may have been written since checked
 		if (bk->dhi && bk->dep == pd_ep && pd_patch(cpu, bk)) {   // only by uops: patch in place
 			bk->ep = pd_ep;
@@ -367,6 +373,7 @@ pd_start:
 #endif
 	pd_cur = bk;
 	bh = bk->host;
+	PT_ADD('B', bk->n, EIP_OF(bh));
 #ifdef FAST_JIT
 	/* native code for the block's first uops, once it has run often enough; it may go on into other blocks' */
 	{

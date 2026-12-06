@@ -272,6 +272,13 @@ static void run(char *line)
 			perfdbg_hdmi(strcmp(b, "on") == 0);
 		return;
 #endif
+#ifdef PD_TRACE
+	} else if (strcmp(cmd, "trace") == 0) {
+		/* what the CPU ran last (fast/fast.h), printed by the emulator's task */
+		extern volatile int cpui386_trace_req;
+		cpui386_trace_req = 1;
+		return;
+#endif
 	} else if (strcmp(cmd, "heap") == 0) {
 		/* every block of the internal RAM drivers can use for DMA */
 		heap_caps_dump(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);

@@ -21,8 +21,8 @@
  * handlers' do (jit_lin).
  *
  * -DJIT_VERIFY: after each run of native code the same instructions are redone by tiny386 from the state
- * before, and registers, segments, flags, eip and the stores compared (host builds; slow). The program
- * exits with status 1 if anything differed.
+ * before, and registers, segments, flags, eip and the stores compared (slow). A host build exits with
+ * status 1 if anything differed; the ESP32 port (idf.py -DJIT_VERIFY=1) prints the differences on the console.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -398,8 +398,14 @@ static void *SLJIT_FUNC jit_h_miss(CPUI386 *cpu, sljit_u32 lin, sljit_s32 size_w
 
 #ifdef JIT_VERIFY
 /* stores of native code, to undo them */
+#ifdef ESP_PLATFORM   /* (no room for the log in internal RAM: from the PSRAM heap, jit_init) */
+#define JV_LOG_N 16384
+void *jit_work_alloc(size_t size);
+static struct jv_store { u8 *p; u8 size; u8 old[4], new[4]; } *jv_log;
+#else
 #define JV_LOG_N 65536
-static struct { u8 *p; u8 size; u8 old[4], new[4]; } jv_log[JV_LOG_N];
+static struct jv_store { u8 *p; u8 size; u8 old[4], new[4]; } jv_log[JV_LOG_N];
+#endif
 static int jv_nlog;
 static void *SLJIT_FUNC jv_h_store(u8 *p, sljit_s32 size)
 {
@@ -1278,6 +1284,9 @@ static void jv_summary(void);
 /* jit_tramp and the way out of native code */
 static bool jit_init(void)
 {
+#if defined(JIT_VERIFY) && defined(ESP_PLATFORM)
+	if (!jv_log && !(jv_log = jit_work_alloc(JV_LOG_N * sizeof(*jv_log)))) return false;
+#endif
 	struct sljit_compiler *C = sljit_create_compiler(NULL);
 	if (!C) return false;
 	bool ok = false;

@@ -537,6 +537,12 @@ static void pc_io_write16(void *o, int addr, u16 val)
 		return;
 	default:
 		fprintf(stderr, "outw 0x%x => 0x%x\n", val, addr);
+#ifdef PD_TRACE
+		if (addr == 0) {   /* nothing sane does that: the trace of what ran (fast/fast.h) */
+			extern volatile int cpui386_trace_req;
+			cpui386_trace_req = 1;
+		}
+#endif
 		return;
 	}
 }

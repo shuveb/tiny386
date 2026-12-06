@@ -5,19 +5,49 @@
  */
 #include <stdio.h>
 
-static struct { u8 *p; int len, off; } fv_log_e[1 << 20];
-static u8 fv_old[1 << 24], fv_new[1 << 24];
+#ifdef ESP_PLATFORM   /* (idf.py -DFAST_VERIFY=1 with USE_FAST=pd: the logs come from the PSRAM heap, and are smaller) */
+#include "esp_heap_caps.h"
+#define FV_LOG_N (1 << 16)
+#define FV_BYTES (1 << 19)
+static struct fv_store { u8 *p; int len, off; } *fv_log_e;
+static u8 *fv_old, *fv_new;
+#else
+#define FV_LOG_N (1 << 20)
+#define FV_BYTES (1 << 24)
+static struct fv_store { u8 *p; int len, off; } fv_log_e[FV_LOG_N];
+static u8 fv_old[FV_BYTES], fv_new[FV_BYTES];
+#endif
 static int fv_n, fv_oldn;
 static bool fv_active;
 static CPUI386 fv_snap;
 static uword fv_ins;
 static long fv_count, fv_bad;
+#ifdef ESP_PLATFORM
+static long fv_over;
+#endif
 
 static void fv_log(u8 *p, int len)
 {
-	if (fv_n == (int) (sizeof(fv_log_e) / sizeof(fv_log_e[0])) || fv_oldn + len > (int) sizeof(fv_old)) {
+#ifdef ESP_PLATFORM
+	if (!fv_log_e) {
+		fv_log_e = heap_caps_malloc(FV_LOG_N * sizeof(*fv_log_e), MALLOC_CAP_SPIRAM);
+		fv_old = heap_caps_malloc(FV_BYTES, MALLOC_CAP_SPIRAM);
+		fv_new = heap_caps_malloc(FV_BYTES, MALLOC_CAP_SPIRAM);
+		if (!fv_log_e || !fv_old || !fv_new) {
+			fprintf(stderr, "fast verify: no memory for the write log\n");
+			abort();
+		}
+	}
+#endif
+	if (fv_n == FV_LOG_N || fv_oldn + len > FV_BYTES) {
+#ifdef ESP_PLATFORM   /* (a long REP: it cannot be undone, so it is not checked) */
+		if (fv_active && fv_over++ < 5) fprintf(stderr, "fast verify: write log full, instruction not checked\n");
+		fv_active = false;
+		return;
+#else
 		fprintf(stderr, "fast verify: write log full\n");
 		abort();
+#endif
 	}
 	fv_log_e[fv_n].p = p;
 	fv_log_e[fv_n].len = len;

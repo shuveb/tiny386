@@ -372,6 +372,74 @@ static noinline bool fast_window(CPUI386 *cpu, uword eip, struct fast_win *w)
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3", "reorder-blocks-algorithm=simple")))
 #endif
+#ifdef PD_TRACE
+/* -DPD_TRACE (testing): a ring of what ran last (blocks, instructions by tiny386, interrupts, exceptions),
+ * printed when cpui386_trace_req is set: by pc.c on a 16-bit OUT to port 0 (a program run wild), or "dm trace"
+ * on the ESP32 port's console. */
+#define PT_N 8192
+struct pt_e { u8 kind, x; u16 cs; u32 eip, base, sp, rep; };   /* rep: times more in a row */
+static struct pt_e *pt_ring;
+static unsigned pt_i;
+volatile int cpui386_trace_req;
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#define PT_ALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM)
+#else
+#define PT_ALLOC(n) malloc(n)
+#endif
+static inline void pt_add(CPUI386 *cpu, int kind, int x, uword eip)
+{
+	if (unlikely(cpui386_trace_req)) return;
+	if (unlikely(!pt_ring) && !(pt_ring = PT_ALLOC(PT_N * sizeof(*pt_ring)))) return;
+	struct pt_e *e = &pt_ring[(pt_i - 1) & (PT_N - 1)];
+	if (pt_i && e->kind == kind && e->eip == eip && e->cs == cpu->seg[SEG_CS].sel) {
+		e->rep++;
+		return;
+	}
+	e = &pt_ring[pt_i++ & (PT_N - 1)];
+	e->rep = 0;
+	e->kind = kind;
+	e->x = x;
+	e->cs = cpu->seg[SEG_CS].sel;
+	e->eip = eip;
+	e->base = cpu->seg[SEG_CS].base;
+	e->sp = cpu->gprx[4].r32;
+}
+static noinline void pt_dump(CPUI386 *cpu)
+{
+	static int dumps;
+	if (!pt_ring || dumps++ >= 20) { cpui386_trace_req = 0; return; }
+	fprintf(stderr, "pd trace: begin (%u records; kind cs:eip sp [x]) cr0 %08x\n", pt_i, (unsigned) cpu->cr0);
+	unsigned n = pt_i < PT_N ? pt_i : PT_N;
+	if (cpui386_trace_req == 2 && n > 1024) n = 1024;   /* an exception: the short one */
+	for (unsigned k = pt_i - n; k != pt_i; k++) {
+		const struct pt_e *e = &pt_ring[k & (PT_N - 1)];
+		fprintf(stderr, "pt %c %04x:%08x %08x %02x +%u\n", e->kind, e->cs, (unsigned) e->eip, (unsigned) e->sp, e->x, (unsigned) e->rep);
+	}
+	/* the code of the last blocks, as it is now */
+	unsigned shown = 0;
+	for (unsigned k = pt_i; k != pt_i - n && shown < 48; k--) {
+		const struct pt_e *e = &pt_ring[(k - 1) & (PT_N - 1)];
+		if (e->kind != 'B' && e->kind != 'S') continue;
+		const uword lin = e->base + e->eip;
+		fprintf(stderr, "ptc %04x:%08x lin %08x:", e->cs, (unsigned) e->eip, (unsigned) lin);
+		if (!(cpu->cr0 & CR0_PG) && lin + 24 < (uword) cpu->phys_mem_size)
+			for (int i = 0; i < 24; i++) fprintf(stderr, " %02x", cpu->phys_mem[lin + i]);
+		fprintf(stderr, "\n");
+		shown++;
+	}
+	fprintf(stderr, "pd trace: now cs %04x eip %08x eax %08x ecx %08x edx %08x ebx %08x esp %08x ebp %08x esi %08x edi %08x ss %04x ds %04x es %04x fl %08x\n",
+		cpu->seg[SEG_CS].sel, (unsigned) cpu->next_ip, cpu->gprx[0].r32, cpu->gprx[1].r32, cpu->gprx[2].r32, cpu->gprx[3].r32,
+		cpu->gprx[4].r32, cpu->gprx[5].r32, cpu->gprx[6].r32, cpu->gprx[7].r32, cpu->seg[SEG_SS].sel, cpu->seg[SEG_DS].sel,
+		cpu->seg[SEG_ES].sel, (unsigned) cpu->flags);
+	fprintf(stderr, "pd trace: end\n");
+	cpui386_trace_req = 0;
+}
+#define PT_ADD(kind, x, eip) pt_add(cpu, (kind), (x), (eip))
+#else
+#define PT_ADD(kind, x, eip) ((void) 0)
+#endif
+
 static bool fast_exec(CPUI386 *cpu, int stepcount)
 {
 #define FL_CAT2(a, b) a##b
@@ -697,6 +765,7 @@ slow:	/* the current instruction goes to tiny386 */
 	PDS_SLOW(ins);
 	eip = EIP_OF(ins);
 slow_eip:
+	PT_ADD('S', 0, eip);
 	cpu->next_ip = eip;
 	cpu->ifetch.paddr = 0;
 	{
@@ -751,11 +820,15 @@ void cpui386_reset(CPUI386 *cpu)
 /* tiny386's cpui386_step, with fast_exec for cpu_exec1 */
 void cpui386_step(CPUI386 *cpu, int stepcount)
 {
+#ifdef PD_TRACE
+	if (unlikely(cpui386_trace_req)) pt_dump(cpu);
+#endif
 	if ((cpu->flags & IF) && cpu->intr) {
 		cpu->intr = false;
 		cpu->halt = false;
 		int no = cpu->cb.pic_read_irq(cpu->cb.pic);
 		cpu->ip = cpu->next_ip;
+		PT_ADD('I', no, cpu->next_ip);
 		TRY1(call_isr(cpu, no, false, 1));
 	}
 
@@ -777,6 +850,16 @@ void cpui386_step(CPUI386 *cpu, int stepcount)
 			pusherr = true;
 		}
 		cpu->next_ip = cpu->ip;
+		PT_ADD('X', cpu->excno, cpu->ip);
+#ifdef PD_TRACE   /* BOUND and invalid opcode: most likely data run as code */
+		if (cpu->excno == 5 || cpu->excno == 6) {   /* once a place: Windows has invalid opcodes of its own */
+			static u32 seen[16]; static int nseen;
+			const u32 key = (u32) cpu->seg[SEG_CS].sel << 16 ^ cpu->ip;
+			int i;
+			for (i = 0; i < nseen && seen[i] != key; i++) ;
+			if (i == nseen && nseen < 16) { seen[nseen++] = key; cpui386_trace_req = 2; }
+		}
+#endif
 
 		TRY1(call_isr(cpu, cpu->excno, pusherr, 1));
 	}
