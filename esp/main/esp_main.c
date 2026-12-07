@@ -27,6 +27,7 @@
 #ifdef USE_DISKMGR
 #include "diskmgr.h"
 #include "settings.h"
+#include "hostclock.h"
 /* time the PC stood still with the disk menu open: not on its clock */
 static uint32_t clock_skipped;
 void emu_clock_skip(uint32_t us)
@@ -338,6 +339,8 @@ static int parse_ini(void* user, const char* section,
 			strlcpy(conf->eth.gateway, value, sizeof(conf->eth.gateway));
 		} else if (NAME("web")) {
 			conf->eth.web = atoi(value);
+		} else if (NAME("ntp")) {
+			strlcpy(conf->eth.ntp, value, sizeof(conf->eth.ntp));
 #endif
 		}
 	}
@@ -382,6 +385,10 @@ void app_main(void)
 	diskmgr_init();
 	/* (NVS is up: picture size, volume ... as the user left them) */
 	settings_init();
+#endif
+#ifdef USE_HOSTCLOCK
+	/* (before the PC starts: it reads its clock from the board's) */
+	hostclock_init();
 #endif
 
 	esp_psram_init();

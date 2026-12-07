@@ -26,11 +26,13 @@ function Shell() {
   const { state, offline } = useBoard();
   const route = parseHash(useHash());
 
-  // The board has no battery clock: give it the browser's time, once per page load.
+  // The board has no battery clock: give it the browser's time and time zone, once per
+  // page load. (It keeps network time when it has that, and takes only the zone.)
   useEffect(() => {
     if (timeSent) return;
     timeSent = true;
-    api.setTime(localIso()).catch(toastError);
+    const now = new Date();
+    api.setTime(localIso(now), -now.getTimezoneOffset()).catch(toastError);
   }, []);
 
   // A file dropped beside a drop zone must not replace the page.

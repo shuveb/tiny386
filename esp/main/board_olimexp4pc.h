@@ -118,6 +118,8 @@
 // pins are the P4's defaults (TX_EN 49, TXD0 34, TXD1 35, CRS_DV 28,
 // RXD0 29, RXD1 30).  From Olimex's p4_board_demo (components/lan_test).
 #define USE_ETH
+/* the PC's clock from network time and the web page: hostclock.c (needs USE_ETH) */
+#define USE_HOSTCLOCK
 #define ETH_PHY_ADDR 1
 #define ETH_PHY_RST_GPIO 51
 #define ETH_MDC_GPIO 31

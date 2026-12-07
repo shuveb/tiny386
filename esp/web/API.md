@@ -68,6 +68,7 @@ disk or a CD image by the top folder it is under, wherever below it lies.
   "hd_sizes_mb": [32, 64, 128, 256, 504, 1024, 2048, 4096, 8192, 16384, 32768],
   "job": null,
   "net": {"ip": "192.168.1.37", "hostname": "espc386"},
+  "clock": {"local": "2026-12-03T17:45:07", "source": "sntp", "utc_offset": 330},
   "paused": false
 }
 ```
@@ -348,9 +349,23 @@ board could not store them: they are gone at its next start.
 
 ## Clock
 
-`POST /api/time` body `{"local": "2026-12-03T17:45:00"}` sets the board's clock (it has
-no battery clock) to the browser's local time; file dates in images come from it. The
-page sends it once when it loads.
+The board's clock is the emulated PC's (its CMOS clock gives the board's time whenever
+it is read) and dates the files written into images. The board has no battery clock:
+the time comes from network time (SNTP, when the LAN has a way to a time server), from
+this request, or from what the board last stored. It runs in local time.
+
+`POST /api/time` body `{"local": "2026-12-03T17:45:00", "utc_offset": 330}`: the
+browser's local time and its offset from UTC in minutes, east positive (-720 to 840);
+either or both. The time is taken unless the board has network time, which it keeps;
+the offset is always taken and stored (network time is UTC: the board adds it). The
+page sends both once when it loads. 400 for a time that is none or before 2026, an
+offset out of range or not a whole number, or a body with neither; 500 when it is in
+force but could not be stored.
+
+`GET /api/state` has `"clock": {"local": "2026-12-03T17:45:07", "source": "sntp",
+"utc_offset": 330}`: the board's time now and where it is from: `none` (never set,
+1970), `stored` (from before a restart, or the time last stored), `browser` (this
+request), `sntp` (network time).
 
 ## Static files
 

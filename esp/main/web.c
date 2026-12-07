@@ -30,6 +30,7 @@
 #include "diskmgr.h"
 #include "imgio.h"
 #include "settings.h"
+#include "hostclock.h"
 #ifdef AUDIO_DEBUG
 #include "audiodbg.h"
 #endif
@@ -347,6 +348,11 @@ static esp_err_t state_get(httpd_req_t *req)
 	eth_get_ip(ip);
 	jprintf("\"net\":{\"ip\":\"%s\",\"hostname\":", ip);
 	jstr(eth_hostname());
+#ifdef USE_HOSTCLOCK
+	hostclock_text(path, 24);
+	jprintf("},\"clock\":{\"local\":\"%s\",\"source\":\"%s\",\"utc_offset\":%d", path,
+		hostclock_source_name(), hostclock_offset());
+#endif
 	jprintf("},\"paused\":%s}", overlay_is_open() ? "true" : "false");
 	return jsend(req);
 }
@@ -388,6 +394,59 @@ static esp_err_t defaults_post(httpd_req_t *req)
 	return err ? send_dm_error(req, err) : send_ok(req);
 }
 
+#ifdef USE_HOSTCLOCK
+/* {"local": "2026-12-07T07:15:00", "utc_offset": 330}: the browser's time and
+   zone, either or both (hostclock.c: the time is not taken once network time
+   has arrived, the offset always is) */
+static esp_err_t time_post(httpd_req_t *req)
+{
+	char body[128], v[32];
+	time_t local = 0;
+	int has_offset = 0, minutes = 0;
+	if (read_body(req, body, sizeof(body)) != 0)
+		return send_error(req, 400, "Bad request");
+	int kl = json_get(body, "local", v, sizeof(v));
+	if (kl && (kl != 1 || hostclock_parse(v, &local) != 0))
+		return send_error(req, 400, "Bad time");
+	int ko = json_get(body, "utc_offset", v, sizeof(v));
+	if (ko) {
+		minutes = atoi(v);
+		if (ko != 3 || !hostclock_offset_ok(minutes))
+			return send_error(req, 400, "utc_offset is minutes east of UTC, -720 to 840");
+		has_offset = 1;
+	}
+	if (!kl && !ko)
+		return send_error(req, 400, "Bad request");
+	if (hostclock_set(local, has_offset, minutes, 0) != 0)
+		return send_error(req, 500, "The clock is set, but the board could not store it");
+	return send_ok(req);
+}
+
+static esp_timer_handle_t clock_timer;
+static httpd_handle_t web_server;
+
+static void clock_work(void *arg)
+{
+	char text[24];
+	(void) arg;
+	hostclock_text(text, sizeof(text));
+	ESP_LOGI(TAG, "network time: %s (UTC%+d min)", text, hostclock_offset());
+	hostclock_save();
+}
+
+static void clock_timer_cb(void *arg)
+{
+	(void) arg;
+	httpd_queue_work(web_server, clock_work, NULL);
+}
+
+void hostclock_changed(void)
+{
+	/* (the TCP/IP task cannot queue the work itself: that is a socket call) */
+	if (clock_timer)
+		esp_timer_start_once(clock_timer, 500000);
+}
+#else
 static esp_err_t time_post(httpd_req_t *req)
 {
 	char body[128], v[32];
@@ -403,6 +462,7 @@ static esp_err_t time_post(httpd_req_t *req)
 	settimeofday(&tv, NULL);
 	return send_ok(req);
 }
+#endif
 
 /* ---- settings ---- */
 
@@ -1402,6 +1462,11 @@ void web_start(void)
 	if (esp_timer_create(&idle, &timer) != ESP_OK ||
 	    esp_timer_start_periodic(timer, 60 * 1000000LL) != ESP_OK)
 		ESP_LOGW(TAG, "no timer: an abandoned upload in parts stays until the next one");
+#ifdef USE_HOSTCLOCK
+	const esp_timer_create_args_t clk = { .callback = clock_timer_cb, .name = "clock_store" };
+	if (esp_timer_create(&clk, &clock_timer) != ESP_OK)
+		clock_timer = NULL;
+#endif
 	web_up = 1;
 	ESP_LOGI(TAG, "web server on port 80");
 }

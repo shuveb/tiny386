@@ -68,6 +68,11 @@ export interface BoardState {
   hd_sizes_mb: number[];
   job: Job | null;
   net: { ip: string; hostname: string };
+  /** The board's clock, which is the PC's. Absent from a board without it.
+   *  local: its time now, no zone; source: where that is from (none: never set, it
+   *  shows 1970; stored: from before the restart, or the time last stored; browser:
+   *  this page; sntp: network time); utc_offset: minutes east of UTC. */
+  clock?: { local: string; source: "none" | "stored" | "browser" | "sntp"; utc_offset: number };
   paused: boolean;
 }
 interface SettingBase {
@@ -195,7 +200,8 @@ export const api = {
     request<Ok>("PUT", `/api/drive/${letter}`, { image }),
   reset: () => request<Ok>("POST", "/api/reset"),
   defaults: () => request<Ok>("POST", "/api/defaults"),
-  setTime: (local: string) => request<Ok>("POST", "/api/time", { local }),
+  /** The browser's time and its offset from UTC in minutes, east positive. */
+  setTime: (local: string, utc_offset: number) => request<Ok>("POST", "/api/time", { local, utc_offset }),
   settings: () => request<Settings>("GET", "/api/settings"),
   /** In force at once and stored; the answer is all the settings as they are then. */
   setSettings: (changes: Record<string, string | number>) => request<Settings>("POST", "/api/settings", changes),

@@ -14,6 +14,8 @@
  *   dm set <key> <value>        change one: dm set scale 4:3, dm set volume 60
  *   dm set defaults
  *   dm heap                     free memory by kind
+ *   dm time [<local time>]      the board's clock (hostclock.c): dm time 2026-12-07T07:15:00
+ *   dm time zone <minutes>      its offset from UTC, east positive
  *   dm perf start|stop|cal      with PERF_DEBUG: sample the emulator, time
  *   dm perf hdmi off|on         memory, stop the HDMI read-out (perfdbg.c)
  *   dm key <key>[+<key>...] ... keys through the keyboard path (so the hot
@@ -37,6 +39,7 @@
 
 #include "diskmgr.h"
 #include "settings.h"
+#include "hostclock.h"
 #ifdef AUDIO_DEBUG
 #include "audiodbg.h"
 #endif
@@ -277,6 +280,23 @@ static void run(char *line)
 		/* what the CPU ran last (fast/fast.h), printed by the emulator's task */
 		extern volatile int cpui386_trace_req;
 		cpui386_trace_req = 1;
+		return;
+#endif
+#ifdef USE_HOSTCLOCK
+	} else if (strcmp(cmd, "time") == 0) {
+		/* "dm time": the board's clock; "dm time 2026-12-07T07:15:00" sets it
+		   (also over network time, until that comes again); "dm time zone 330":
+		   minutes east of UTC */
+		time_t t;
+		char text[24];
+		int bad = 0;
+		if (a && strcmp(a, "zone") == 0)
+			bad = !b || hostclock_set(0, 1, atoi(b), 0);
+		else if (a)
+			bad = hostclock_parse(a, &t) || hostclock_set(t, 0, 0, 1);
+		hostclock_text(text, sizeof(text));
+		printf("dm: time %s source %s utc_offset %d%s\n", text, hostclock_source_name(),
+		       hostclock_offset(), bad ? " (refused or not stored)" : "");
 		return;
 #endif
 	} else if (strcmp(cmd, "heap") == 0) {

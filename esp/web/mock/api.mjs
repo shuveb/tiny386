@@ -224,6 +224,8 @@ function reset() {
     job: null,
     jobTimer: S?.jobTimer ?? null,
     clockOffset: 0,
+    clockSource: "stored",   // none, stored, browser, sntp (hostclock.c)
+    utcOffset: 0,
     resets: 0,
     settings: Object.fromEntries(SETTINGS.map((d) => [d.key, d.default])),
     settingsFail: false, // POST /api/settings changes the value but answers "not stored" (500)
@@ -422,6 +424,7 @@ function stateJson() {
     hd_sizes_mb: HD_SIZES_MB,
     job: S.job,
     net: { ip: "192.168.1.37", hostname: "espc386" },
+    clock: { local: now(), source: S.clockSource, utc_offset: S.utcOffset },
     paused: S.paused,
   };
 }
@@ -891,6 +894,7 @@ function mockSet(res, q) {
   // a drive tiny386.ini uses for something else: fixed=e, and fixed= for none
   if (q.has("fixed")) S.fixed = new Set([...q.get("fixed")].filter((l) => LETTERS.includes(l)));
   if (flag("settingsfail") !== null) S.settingsFail = flag("settingsfail");
+  if (["none", "stored", "browser", "sntp"].includes(q.get("clocksource"))) S.clockSource = q.get("clocksource");
   if (/^[1-9]\d{2}x[1-9]\d{2}$/.test(q.get("mode") ?? "")) S.mode = q.get("mode");
   // a setting changed on the board itself (its on-screen menu): set=volume:40
   if (q.has("set")) {
@@ -964,10 +968,23 @@ export async function handle(req, res) {
       ok(res);
     } else if (what === "time" && n === 2 && m === "POST") {
       const body = await readJson(req);
-      const t = body && typeof body.local === "string" ? new Date(body.local) : null;
-      if (!t || Number.isNaN(t.getTime())) fail(res, 400, "Bad time");
+      // as time_post() in web.c: either or both; the time is not taken over network time
+      const has = (k) => body && Object.hasOwn(body, k);
+      const t = has("local") && typeof body.local === "string" ? new Date(body.local) : null;
+      const off = body?.utc_offset;
+      if (!has("local") && !has("utc_offset")) fail(res, 400, "Bad request");
+      else if (has("local") && (!t || Number.isNaN(t.getTime()))) fail(res, 400, "Bad time");
+      else if (has("utc_offset") && !(Number.isInteger(off) && off >= -720 && off <= 840))
+        fail(res, 400, "utc_offset is minutes east of UTC, -720 to 840");
       else {
-        S.clockOffset = t.getTime() - Date.now();
+        if (has("utc_offset")) {
+          if (S.clockSource === "sntp") S.clockOffset += (off - S.utcOffset) * 60000;
+          S.utcOffset = off;
+        }
+        if (t && S.clockSource !== "sntp") {
+          S.clockOffset = t.getTime() - Date.now();
+          S.clockSource = "browser";
+        }
         ok(res);
       }
     } else if (what === "sd" && a === "format" && n === 3 && m === "POST") {

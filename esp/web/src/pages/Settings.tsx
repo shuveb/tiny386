@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleAlert, Monitor, RotateCcw } from "lucide-react";
+import { CircleAlert, Clock, Monitor, RotateCcw } from "lucide-react";
+import { useBoard } from "@/lib/board";
+import { formatTime, utcOffsetText } from "@/lib/format";
 import { api, type NumberSetting, type Setting, type Settings } from "@/lib/api";
 import { toast, toastError } from "@/lib/toast";
 import { Alert } from "@/components/ui/alert";
@@ -112,6 +114,42 @@ function SettingCard({ setting, disabled, onChange }: { setting: Setting; disabl
   );
 }
 
+const CLOCK_SOURCES = {
+  none: "It has not been set since the board was switched on.",
+  stored: "This is from before the board restarted; network time has not arrived yet.",
+  browser: "Set from this browser. Network time has not arrived.",
+  sntp: "Set from network time.",
+} as const;
+
+/** The board's clock: shown, not changed here (the page sets it by loading). */
+function ClockCard() {
+  const { state } = useBoard();
+  const clock = state?.clock;
+  if (!clock) return null;
+  return (
+    <Card data-testid="clock">
+      <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-3 pt-4">
+        <Clock aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1 basis-60 text-sm">
+          <div className="font-medium">
+            The PC's clock:{" "}
+            <span className="font-mono" data-testid="clock-time">
+              {clock.source === "none" ? "not set" : formatTime(clock.local)}
+            </span>{" "}
+            <span className="font-normal text-muted-foreground" data-testid="clock-zone">
+              ({utcOffsetText(clock.utc_offset)})
+            </span>
+          </div>
+          <div className="text-muted-foreground" data-testid="clock-source">
+            {CLOCK_SOURCES[clock.source] ?? ""} The time zone is this browser's, taken when the page loads. DOS and
+            Windows read the clock when they start.
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function SettingsPage() {
   const [data, setData] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -216,6 +254,8 @@ export default function SettingsPage() {
       {data.settings.map((s) => (
         <SettingCard key={s.key} setting={s} disabled={working} onChange={(next) => change(s, next)} />
       ))}
+
+      <ClockCard />
     </>
   );
 }

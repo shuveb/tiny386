@@ -25,6 +25,7 @@
 #include "mdns.h"
 
 #include "diskmgr.h"
+#include "hostclock.h"
 
 #define ETH_DHCP_WAIT_S 15
 
@@ -124,6 +125,9 @@ static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 	ip_event_got_ip_t *e = data;
 	have_ip = 1;
 	ESP_LOGI(TAG, "address " IPSTR "  http://%s.local/", IP2STR(&e->ip_info.ip), cfg.hostname);
+#ifdef USE_HOSTCLOCK
+	hostclock_net_up();
+#endif
 }
 
 void eth_start(const eth_config_t *conf)
@@ -183,6 +187,9 @@ void eth_start(const eth_config_t *conf)
 		return;
 	}
 	esp_netif_set_hostname(netif, cfg.hostname);
+#ifdef USE_HOSTCLOCK
+	hostclock_net_init(cfg.ntp);
+#endif
 
 	if (mdns_init() == ESP_OK) {
 		mdns_hostname_set(cfg.hostname);

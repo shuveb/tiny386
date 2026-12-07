@@ -89,6 +89,7 @@ ${JIT_SRC}
 "dmconsole.c"
 "settings.c"
 "eth.c"
+"hostclock.c"
 "web.c"
 ${WEB_UI_FILES}
 INCLUDE_DIRS "")

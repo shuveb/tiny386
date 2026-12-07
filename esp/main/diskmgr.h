@@ -283,6 +283,7 @@ typedef struct {
 	char hostname[32];
 	char ip[16], netmask[16], gateway[16];
 	int web;   /* 0: no web server */
+	char ntp[64];   /* the time server; "": the default, "0": none (hostclock.c) */
 } eth_config_t;
 void eth_start(const eth_config_t *conf);
 /* the network could not be started (not: no cable) */

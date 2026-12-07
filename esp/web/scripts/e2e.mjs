@@ -130,6 +130,10 @@ try {
   check(requests.some((r) => r === `POST ${BASE}/api/time`), "POST /api/time sent on load");
   const clock = (await mock("")).clock;
   check(Math.abs(new Date(clock).getTime() - Date.now()) < 5000, `mock clock set to browser time (${clock})`);
+  const zone = -new Date().getTimezoneOffset();
+  const boardClock = (await (await fetch(`${BASE}/api/state`)).json()).clock;
+  check(boardClock.source === "browser" && boardClock.utc_offset === zone,
+    `the board has the browser's time and UTC offset (${JSON.stringify(boardClock)}, ${zone})`);
   await shot(page, "01-drives");
 
   await page.getByTestId("drive-b").getByRole("button", { name: "Insert…" }).click();
@@ -1033,6 +1037,33 @@ try {
   await expect(page.getByTestId("picture").getByText("720x400 shown 720x400"), "the picture's size on HDMI is shown (720x400 as it is)");
   await expect(card("scale").getByText("never pulled out of shape"), "the help says the shape is kept");
   check(await page.getByRole("button", { name: "Back to the defaults" }).isDisabled(), "Back to the defaults is off while nothing is changed");
+  // the clock card: what the board's clock says and where it is from
+  const zoneText = (min) => {
+    if (!min) return "UTC";
+    const a = Math.abs(min);
+    return `UTC${min < 0 ? "-" : "+"}${Math.floor(a / 60)}${a % 60 ? `:${String(a % 60).padStart(2, "0")}` : ""}`;
+  };
+  await expect(page.getByTestId("clock-source").getByText("Set from this browser"), "the clock card says the time is this browser's");
+  await expect(page.getByTestId("clock-zone").getByText(`(${zoneText(zone)})`, { exact: true }), `and its UTC offset (${zoneText(zone)})`);
+  check(/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(await page.getByTestId("clock-time").innerText()), "and the time");
+  await mock("clocksource=sntp");
+  await expect(page.getByTestId("clock-source").getByText("Set from network time"), "network time is said when the board has it");
+  {
+    const before = (await (await fetch(`${BASE}/api/state`)).json()).clock;
+    const r = await fetch(`${BASE}/api/time`, { method: "POST", body: JSON.stringify({ local: "2030-01-01T00:00:00", utc_offset: before.utc_offset + 60 }) });
+    const after = (await (await fetch(`${BASE}/api/state`)).json()).clock;
+    const moved = (new Date(after.local) - new Date(before.local)) / 60000;
+    check(r.status === 200 && after.source === "sntp" && after.utc_offset === before.utc_offset + 60 && Math.abs(moved - 60) < 1,
+      `over network time the browser's time is not taken, its offset is (moved ${moved} min)`);
+    await fetch(`${BASE}/api/time`, { method: "POST", body: JSON.stringify({ utc_offset: before.utc_offset }) });
+    for (const [body, why] of [[{}, "nothing"], [{ local: "soon" }, "a bad time"], [{ utc_offset: 900 }, "an offset past +14 h"], [{ utc_offset: "60" }, "an offset as a string"]]) {
+      const bad = await fetch(`${BASE}/api/time`, { method: "POST", body: JSON.stringify(body) });
+      check(bad.status === 400, `POST /api/time with ${why} is refused (${bad.status})`);
+    }
+  }
+  await mock("clocksource=none");
+  await expect(page.getByTestId("clock-time").getByText("not set"), "a clock never set is shown as not set");
+  await mock("clocksource=browser");
   await shot(page, "30-settings");
 
   await card("scale").getByRole("radio", { name: /Full height, 4:3/ }).check();

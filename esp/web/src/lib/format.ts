@@ -29,6 +29,14 @@ export function localIso(d = new Date()): string {
   );
 }
 
+/** Minutes east of UTC as "UTC+5:30", "UTC-8", "UTC". */
+export function utcOffsetText(minutes: number): string {
+  if (!minutes) return "UTC";
+  const a = Math.abs(minutes);
+  const m = a % 60;
+  return `UTC${minutes < 0 ? "-" : "+"}${Math.floor(a / 60)}${m ? `:${String(m).padStart(2, "0")}` : ""}`;
+}
+
 export function percent(done: number, total: number): number {
   if (!(total > 0)) return 0;
   return Math.max(0, Math.min(100, (done / total) * 100));
