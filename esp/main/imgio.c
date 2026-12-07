@@ -10,7 +10,9 @@
 #include "esp_heap_caps.h"
 #include "ff.h"
 
+#include "esp_timer.h"
 #include "imgio.h"
+#include "diskmgr.h"
 
 static const char *TAG = "imgio";
 
@@ -289,9 +291,18 @@ int64_t imgio_ftello(imgio_t *f)
 	return f->pos;
 }
 
+/* These two are the emulated drives' (ide.c), called by the emulator's task,
+   which stands still meanwhile: the time the card takes is not on the PC's
+   clock (emu_clock_skip()).  With it there, a write that took longer than a
+   timer tick left the next tick waiting when the guest's timer handler
+   returned, and SMARTDRV writes from that handler: ticks nested until
+   Windows 95 Setup's DOS extender ran out of interrupt stacks ("Standard
+   Mode: Stack Overflow" while copying files, 2026-12-07). */
 size_t imgio_fread(void *buf, size_t size, size_t n, imgio_t *f)
 {
+	int64_t t0 = esp_timer_get_time();
 	int got = imgio_read(f, f->pos, buf, size * n);
+	emu_clock_skip((uint32_t) (esp_timer_get_time() - t0));
 	if (got <= 0)
 		return 0;
 	f->pos += got;
@@ -300,7 +311,10 @@ size_t imgio_fread(void *buf, size_t size, size_t n, imgio_t *f)
 
 size_t imgio_fwrite(const void *buf, size_t size, size_t n, imgio_t *f)
 {
-	if (imgio_write(f, f->pos, buf, size * n) != 0)
+	int64_t t0 = esp_timer_get_time();
+	int err = imgio_write(f, f->pos, buf, size * n);
+	emu_clock_skip((uint32_t) (esp_timer_get_time() - t0));
+	if (err != 0)
 		return 0;
 	f->pos += size * n;
 	return n;
