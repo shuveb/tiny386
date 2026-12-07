@@ -44,12 +44,30 @@ static const char fdauto[] =
 	"SET OS_VERSION=1.4\r\n"
 	"alias reboot=fdapm warmboot\r\n"
 	"alias halt=fdapm poweroff\r\n"
-	"CTMOUSE.EXE\r\n"
+	"CTMOUSE.EXE > NUL\r\n"
 	/* the CD-ROM drive (UDVD2.SYS in FDCONFIG.SYS, copied from the floppy) */
-	"SHSUCDX.COM /D:?ESPCD001 /~+ /Q+\r\n"
+	"SHSUCDX.COM /D:?ESPCD001 /~+ /Q+ > NUL\r\n"
+	/* the start screen, as the floppy's (dos/floppy/FDAUTO.BAT); ESPC.COM
+	   (the banner, colours, the CD drive's letter) comes with the floppy's
+	   files, and a floppy from before it has none */
+	"if not exist C:\\FREEDOS\\BIN\\ESPC.COM goto plain\r\n"
+	"cls\r\n"
 	"echo.\r\n"
-	"echo FreeDOS 1.4 on tiny386, booted from this hard disk image.\r\n"
-	"echo.\r\n";
+	"ESPC\r\n"
+	"echo.\r\n"
+	"ESPC  {0E}Ctrl+Alt+F12{07}  the menu: floppy, hard disk and CD images, settings, reset\r\n"
+	"ESPC  {0E}Web page{07}      http://espc386.local, or the address the menu shows:\r\n"
+	"ESPC                upload and manage images, look into them, the same settings\r\n"
+	"echo.\r\n"
+	"ESPC  {0B}C:{07}            this hard disk image; FreeDOS and its programs in C:\\FREEDOS\r\n"
+	"ESPC  {0B}{cd}{07}            CD-ROM: discs are put in from the menu or the web page\r\n"
+	"echo.\r\n"
+	"goto end\r\n"
+	":plain\r\n"
+	"echo.\r\n"
+	"echo FreeDOS 1.4 on ESPC386, booted from this hard disk image.\r\n"
+	"echo.\r\n"
+	":end\r\n";
 
 static struct {
 	FIL in, out;
